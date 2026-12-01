@@ -138,7 +138,7 @@ enum SaveResumeTestJob {
                 || arguments.contains("--test-duplicate") || arguments.contains("--test-send-file")
                 || arguments.contains("--test-linux-share") || arguments.contains("--test-ctl")
                 || arguments.contains("--test-disk-info") || arguments.contains("--run-in-guest")
-                || arguments.contains("--test-printers") || arguments.contains("--test-camera") || arguments.contains("--test-3d") || arguments.contains("--test-windows-3d") || arguments.contains("--test-repair") || arguments.contains("--test-finder-send") || arguments.contains("--test-tour") || arguments.contains("--test-machine-check") || arguments.contains("--test-sr-setup") || arguments.contains("--test-windows-apps") || arguments.contains("--test-backup") || arguments.contains("--test-sound-ear") || arguments.contains("--test-stuck") || arguments.contains("--test-camera-save")
+                || arguments.contains("--test-printers") || arguments.contains("--test-camera") || arguments.contains("--test-3d") || arguments.contains("--test-windows-3d") || arguments.contains("--test-repair") || arguments.contains("--test-finder-send") || arguments.contains("--test-tour") || arguments.contains("--test-machine-check") || arguments.contains("--test-sr-setup") || arguments.contains("--test-windows-apps") || arguments.contains("--test-command-tab") || arguments.contains("--test-backup") || arguments.contains("--test-sound-ear") || arguments.contains("--test-stuck") || arguments.contains("--test-camera-save")
                 || arguments.contains("--test-screen-readers") || arguments.contains("--test-hid-bridge")
                 || arguments.contains("--test-background") || arguments.contains("--test-monitors")
                 || arguments.contains("--test-agent-shutdown") || arguments.contains("--test-remote-desktop") || arguments.contains("--test-restore-undo")
@@ -684,6 +684,9 @@ enum SaveResumeTestJob {
             }
             if arguments.contains("--test-windows-apps") {
                 await finish(await windowsAppsHelper(folderURL))
+            }
+            if arguments.contains("--test-command-tab") {
+                await finish(await commandTab(folderURL))
             }
             if arguments.contains("--test-sr-setup") {
                 await finish(await screenReaderSetup(folderURL, guest))
@@ -1380,6 +1383,113 @@ enum SaveResumeTestJob {
     /// shipped or were written without ever being compiled in Windows. On a
     /// clone, it compiles and installs, lists the open apps, opens a program
     /// asked for through the requests folder, and refuses an unknown one.
+    /// Signs the test account in when nobody is: a fresh password through
+    /// the agent, then typed at the sign-in screen (as windowsAppsHelper).
+    private static func signInForTest(_ manager: VMManager, _ agent: String) async -> Bool {
+        var tasks = await exec(agent, program: "tasklist.exe", args: ["/fo", "csv", "/nh"]) ?? ""
+        if !tasks.lowercased().contains("explorer.exe") {
+            let password = "T" + UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(16).lowercased() + "x1"
+            _ = await exec(agent, program: "net.exe", args: ["user", "avmtest", password])
+            for _ in 0..<6 where !tasks.lowercased().contains("explorer.exe") {
+                try? await Task.sleep(for: .seconds(30))
+                _ = try? await manager.sendQMPCommand("send-key", arguments: ["keys": [["type": "qcode", "data": "spc"]]])
+                try? await Task.sleep(for: .seconds(4))
+                _ = await manager.typeText(password + "\n")
+                try? await Task.sleep(for: .seconds(30))
+                tasks = await exec(agent, program: "tasklist.exe", args: ["/fo", "csv", "/nh"]) ?? ""
+            }
+        }
+        return tasks.lowercased().contains("explorer.exe")
+    }
+
+    /// --test-command-tab (2026-12-01, the user's and Daniel's report: they
+    /// switched to a Windows app with Command-Tab "and nothing happens";
+    /// its Mac app only showed a window that asked for Command-Shift-E).
+    /// The whole chain on a clone of the Windows machine, with the setting
+    /// on: Guest House makes Character Map's Mac app, the test switches to
+    /// it as Command-Tab does, and Guest House must ask Windows for that app.
+    private static func commandTab(_ folder: URL) async -> Bool {
+        let clone = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + "-ct-\(UUID().uuidString.prefix(8))")
+        let copy = Process()
+        copy.executableURL = URL(fileURLWithPath: "/bin/cp")
+        copy.arguments = ["-c", "-R", folder.path, clone.path]
+        try? copy.run()
+        copy.waitUntilExit()
+        defer { try? FileManager.default.removeItem(at: clone) }
+        let support = FileManager.default.temporaryDirectory.appendingPathComponent("avm-ct-\(UUID().uuidString.prefix(8))")
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        AVMPaths.supportDirectoryOverride = support
+        defer { try? FileManager.default.removeItem(at: support) }
+        let store = VMStore()
+        var config = configuration(folder: clone, guest: .windows)
+        config.name = "CT Test"
+        config.windowsAppsInCommandTab = true
+        store.save(config)
+        ControlServer.shared.start()
+        WindowsApps.shared.start()
+        defer { WindowsApps.shared.quitAll() }
+        let session = MachineSessions.shared.start(config, vmStore: store, focusLock: nil, windowless: true, takesKeyboard: false)
+        for _ in 0..<600 where session.vmState != .running { try? await Task.sleep(for: .milliseconds(500)) }
+        guard let agent = session.manager.guestAgentSocketPath, await waitForAgent(agent, seconds: 600) else {
+            check("the machine started and answers", false); session.forceStop(); return false
+        }
+        check("someone is signed in", await signInForTest(session.manager, agent))
+        // Opened in Windows by the helper, in the signed-in session, once
+        // the helper is in (WindowsApps' own watch installs it).
+        var opened = false
+        for _ in 0..<60 where !opened {
+            try? await Task.sleep(for: .seconds(5))
+            let installed = (try? await WindowsApps.readGuestFile(session.manager, WindowsApps.guestFolder + #"\apps\running.txt"#)) ?? nil
+            guard !(installed ?? "").isEmpty else { continue }
+            opened = (try? await WindowsApps.writeGuestFile(session.manager, WindowsApps.guestFolder + #"\requests\request-ct1.txt"#,
+                                                            "ct1\tlaunch\t" + #"c:\windows\system32\charmap.exe"# + "\t\(Int(Date().timeIntervalSince1970))\n")) != nil
+        }
+        check("Character Map was asked to open in Windows", opened)
+        let prefix = (Bundle.main.bundleIdentifier ?? "") + ".windowsapp."
+        var standIn: NSRunningApplication?
+        for _ in 0..<120 where standIn == nil {
+            try? await Task.sleep(for: .seconds(2))
+            standIn = NSWorkspace.shared.runningApplications.first {
+                $0.bundleIdentifier?.hasPrefix(prefix) == true && ($0.localizedName ?? "").contains("Character Map")
+            }
+        }
+        print("   Mac app: \(standIn?.localizedName ?? "none")")
+        check("Character Map has its own Mac app, as Command-Tab lists it", standIn != nil)
+        guard let standIn else { session.forceStop(); return false }
+        // As Command-Tab does: the app becomes the active one, nothing more.
+        // As Command-Tab does: the app is made active, and nothing else
+        // reaches it. macOS refuses a test in the background
+        // NSRunningApplication.activate (it may only yield the front it
+        // holds), so AppleScript's activate, which is an activation and not
+        // an open: an open reaches the app another way, which asked Windows
+        // before the fix too.
+        let script = Process()
+        script.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        script.arguments = ["-e", "tell application id \"\(standIn.bundleIdentifier ?? "")\" to activate"]
+        try? script.run()
+        script.waitUntilExit()
+        var switched = false
+        for _ in 0..<10 where !switched {
+            try? await Task.sleep(for: .milliseconds(500))
+            switched = standIn.isActive
+        }
+        print("   osascript ended \(script.terminationStatus); Character Map's Mac app active: \(switched)")
+        check("the switch to it was allowed", switched)
+        var answer: (key: String, answer: String)?
+        for _ in 0..<60 where answer == nil {
+            try? await Task.sleep(for: .seconds(1))
+            answer = WindowsApps.shared.lastLaunch
+        }
+        print("   asked for \(answer?.key ?? "nothing"): \(answer?.answer ?? "no answer")")
+        check("switching to it asked Windows for Character Map", answer?.key.lowercased().contains("charmap") == true)
+        // "In front" isn't required: nobody is typing in this machine, and
+        // Windows may then refuse the helper the foreground.
+        check("and Windows found its window", answer?.answer == "ok" || answer?.answer.contains("kept another window in front") == true)
+        session.forceStop()
+        for _ in 0..<120 where MachineSessions.shared.session(for: config.id) != nil { try? await Task.sleep(for: .milliseconds(500)) }
+        return ok
+    }
+
     private static func windowsAppsHelper(_ folder: URL) async -> Bool {
         let clone = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + "-apps-\(UUID().uuidString.prefix(8))")
         let copy = Process()

@@ -260,6 +260,11 @@ struct ReleaseNote {
 enum ReleaseNotes {
     /// Newest first.
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "0.4.63", changes: [
+            "Command-Tab now takes you straight into a Windows app. Choose one, such as Google Chrome with your machine's name after it, let go, and the app comes forward in Windows with your keyboard in it. Before, you landed on a small window and had to press Command-Shift-E, so it seemed nothing happened. A click on the app's Dock icon does the same. Control-Command-Escape still brings you back to the Mac. Thanks to Daniel for the report.",
+            "If Guest House can't bring the app forward, for example while the machine is still starting, the app's small window appears and says why, and Command-Shift-E in it tries again.",
+            "Behind the scenes: every release is now also tested by switching to a Windows app the way Command-Tab does.",
+        ]),
         ReleaseNote(version: "0.4.62", changes: [
             "Fixed: after the Mac slept, for example with the lid closed, Windows could keep the wrong time, even the wrong date, for hours. Guest House tried to set the machine's clock only once when the Mac woke, and gave up if Windows was slow to answer in that moment. Windows' own time service is often stopped, so nothing corrected it. Guest House now keeps trying for two minutes after a wake, and you don't need to choose Sync now in Windows any more. Thanks to Daniel for the report.",
             "Fixed: a Windows machine could start with its clock hours out, when Windows' time zone differs from the Mac's. Guest House now sets the clock from the Mac's at every start, as soon as the machine can answer.",

@@ -400,9 +400,10 @@ Windows by accident. Turn either back on in Settings, General.
 While a Windows machine runs, every app with a window open in it is in
 your Mac's Command-Tab list as an app of its own, such as "Microsoft Word
 (Amena-PC)", added when it opens and gone when it closes. Command-Tab to
-one and VoiceOver reads its window; press **Command-Shift-E** and the app
-comes forward in Windows and your keyboard goes into the machine, where
-NVDA, JAWS or Narrator read it as usual. Control-Command-Escape brings
+one and let go: the app comes forward in Windows and your keyboard goes
+into the machine, where NVDA, JAWS or Narrator read it as usual. If
+Guest House can't do that, its small window says why, and
+**Command-Shift-E** in it tries again. Control-Command-Escape brings
 you back to the Mac, where Command-Tab takes you to the next one. While
 your keyboard is in Windows, Command-Tab stays off, as it always has.
 

@@ -119,6 +119,9 @@ final class WindowsApps {
     private var requestNumber = 0
     /// Launches under way, by machine and app key: one at a time each.
     private var launching: Set<String> = []
+    /// The last app asked for and Windows' answer, "ok" or why not, for
+    /// --test-command-tab (2026-12-01).
+    private(set) var lastLaunch: (key: String, answer: String)?
     /// Pinned ones looked over this run (refreshPinned).
     private var pinnedRefreshed = false
     /// Each running machine's own app, by machine ID (syncMachines).
@@ -836,6 +839,7 @@ final class WindowsApps {
             guard let reply = try? await Self.readGuestFile(manager, replyPath) else { continue }
             let parts = reply.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t", maxSplits: 2).map(String.init)
             guard parts.first == id else { continue }
+            lastLaunch = (appKey, parts.count > 1 && parts[1] == "ok" ? "ok" : (parts.count > 2 ? parts[2] : "failed"))
             if parts.count > 1, parts[1] == "ok" {
                 AVMLog.write("Windows apps: \(name) open and in front in \(machineName); entering", category: "WindowsApps")
                 BackgroundMode.shared.comeForward(announce: false)

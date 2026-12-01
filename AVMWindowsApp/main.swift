@@ -8,7 +8,8 @@
 // stops. It has one window, which VoiceOver reads on the way in, and one
 // command: Command-Shift-E, as Guest House's own Enter, which asks Guest House, through
 // its control socket, to bring the app forward in Windows and lock the
-// keyboard into it. Control-Command-Escape comes back, as always.
+// keyboard into it. Control-Command-Escape comes back, as always. Since
+// 2026-12-01 switching to it with Command-Tab does the same by itself.
 //
 // Pinned (2026-10-30): Keep in Dock and Applications makes a lasting copy
 // in /Applications/Guest House Windows Apps (the home folder's Applications when
@@ -173,21 +174,24 @@ final class WindowsAppStandIn: StandIn {
         let keep = NSButton(title: pinned ? "Remove from Dock and Applications" : "Keep in Dock and Applications",
                             target: self, action: #selector(togglePinned(_:)))
         makeWindow(title: "\(appName) in \(machineName)", text: text, buttons: [enter, keep])
-        if !NSApp.isHidden { window?.makeKeyAndOrderFront(nil) }
         // Opened by the person, not by Guest House: open the app.
         if openedByPerson { openApp() }
     }
 
-    /// Back from Command-Tab: the window is what VoiceOver reads.
+    /// Switched to with Command-Tab: straight into the app, as a machine's
+    /// own stand-in goes straight into the machine (2026-12-01, the user's
+    /// and Daniel's report: releasing Command-Tab on an app "and nothing
+    /// happens"; until then it only showed this window, and Command-Shift-E
+    /// was the one way in). The window shows only if Guest House couldn't,
+    /// to say why; Command-Shift-E and its button stay for then.
     override func applicationDidBecomeActive(_ notification: Notification) {
-        window?.makeKeyAndOrderFront(nil)
+        handOver("launch-app", showingWindowIfRefused: true)
     }
 
     /// A click on its Dock icon while it runs.
     override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        window?.makeKeyAndOrderFront(nil)
-        openApp()
-        return true
+        handOver("launch-app", showingWindowIfRefused: true)
+        return false
     }
 
     private func buildMenu() {

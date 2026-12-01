@@ -737,9 +737,8 @@ dashboard's Start buttons work too.
   Command-Tab in one's Settings: it leaves the list at once.
 - **Windows apps in Command-Tab.** While Windows runs, each app open in
   it is in your Mac's Command-Tab list (and the Dock), named for the app
-  and the machine. Command-Tab to one, press Command-Shift-E, and it comes
-  forward in Windows with your keyboard in it, for NVDA, JAWS or
-  Narrator. Control-Command-Escape comes back. The first time, Guest House puts a
+  and the machine. Command-Tab to one and let go, and it comes forward in
+  Windows with your keyboard in it, for NVDA, JAWS or Narrator. Control-Command-Escape comes back. The first time, Guest House puts a
   small helper in Windows for this, which takes a few seconds. It's on
   unless you turn it off in the machine's Settings.
 - **Keep a Windows app in the Dock and Applications.** Command-Tab to
