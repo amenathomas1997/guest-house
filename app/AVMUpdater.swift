@@ -260,6 +260,11 @@ struct ReleaseNote {
 enum ReleaseNotes {
     /// Newest first.
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "0.4.64", changes: [
+            "New: Guest House now tells you when Windows tries to use a microphone it isn't allowed. A machine can only hear your Mac's microphone when Let Windows use your Mac's microphone is on in its Settings, and that is off until you turn it on. Until now, a call in Windows, in Zoom for example, simply sent silence and nothing said why. Now, the first time something in Windows starts listening, Guest House says the microphone is off for that machine and how to turn it on.",
+            "To turn it on: shut the machine down, open its Settings, turn on Let Windows use your Mac's microphone under Microphone, and start it again. macOS asks once whether Guest House may use the microphone.",
+            "This is for Windows machines only for now. Linux opens the microphone by itself when its desktop starts, so Guest House can't tell when an app in Linux really wants it.",
+        ]),
         ReleaseNote(version: "0.4.63", changes: [
             "Command-Tab now takes you straight into a Windows app. Choose one, such as Google Chrome with your machine's name after it, let go, and the app comes forward in Windows with your keyboard in it. Before, you landed on a small window and had to press Command-Shift-E, so it seemed nothing happened. A click on the app's Dock icon does the same. Control-Command-Escape still brings you back to the Mac. Thanks to Daniel for the report.",
             "If Guest House can't bring the app forward, for example while the machine is still starting, the app's small window appears and says why, and Command-Shift-E in it tries again.",

@@ -3312,3 +3312,31 @@ final class InstallWedgeTests: XCTestCase {
         XCTAssertTrue(before.contains("start over from the beginning"))
     }
 }
+
+final class MicrophoneOffWatchTests: XCTestCase {
+    private let line = "audio: Could not create a backend for voice `adc'"
+
+    func testTheStartsOwnLineIsNotSpoken() {
+        var watch = MicrophoneOffWatch()
+        XCTAssertFalse(watch.shouldSpeak(line, secondsSinceStart: 1, microphoneShared: false))
+        XCTAssertFalse(watch.spoken)
+    }
+
+    func testRecordingLaterIsSpokenOnce() {
+        var watch = MicrophoneOffWatch()
+        XCTAssertTrue(watch.shouldSpeak(line, secondsSinceStart: 1500, microphoneShared: false))
+        XCTAssertFalse(watch.shouldSpeak(line, secondsSinceStart: 1501, microphoneShared: false), "a burst of lines says it once")
+    }
+
+    func testNothingIsSaidWhenTheMicrophoneIsSharedOrForOtherLines() {
+        var watch = MicrophoneOffWatch()
+        XCTAssertFalse(watch.shouldSpeak(line, secondsSinceStart: 1500, microphoneShared: true))
+        XCTAssertFalse(watch.shouldSpeak("audio: Could not create a backend for voice `dac'", secondsSinceStart: 1500, microphoneShared: false))
+    }
+
+    func testTheWordsNameTheSettingAndWhatToDo() {
+        let words = MicrophoneOffWatch.words(machine: "Amena-PC", guest: "Windows")
+        XCTAssertTrue(words.contains("Let Windows use your Mac's microphone"), "the Settings toggle's own label")
+        XCTAssertTrue(words.contains("shut Amena-PC down"))
+    }
+}

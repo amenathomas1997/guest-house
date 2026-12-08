@@ -134,7 +134,7 @@ enum SaveResumeTestJob {
     static let flag = "--test-save-resume"
 
     static func runIfAsked(arguments: [String] = CommandLine.arguments) {
-        guard arguments.contains(flag) || arguments.contains("--test-microphone") || arguments.contains("--test-two-machines") || arguments.contains("--test-stress") || arguments.contains("--test-blue-screen") || arguments.contains("--test-machine-drives") || arguments.contains("--test-install-apps") || arguments.contains("--test-keyboard-layout") || arguments.contains("--test-control-alt") || arguments.contains("--test-typing") || arguments.contains("--test-install-watch") || arguments.contains("--test-wake-clock") || arguments.contains("--test-utm-export")
+        guard arguments.contains(flag) || arguments.contains("--test-microphone") || arguments.contains("--test-microphone-off") || arguments.contains("--test-two-machines") || arguments.contains("--test-stress") || arguments.contains("--test-blue-screen") || arguments.contains("--test-machine-drives") || arguments.contains("--test-install-apps") || arguments.contains("--test-keyboard-layout") || arguments.contains("--test-control-alt") || arguments.contains("--test-typing") || arguments.contains("--test-install-watch") || arguments.contains("--test-wake-clock") || arguments.contains("--test-utm-export")
                 || arguments.contains("--test-duplicate") || arguments.contains("--test-send-file")
                 || arguments.contains("--test-linux-share") || arguments.contains("--test-ctl")
                 || arguments.contains("--test-disk-info") || arguments.contains("--run-in-guest")
@@ -860,6 +860,9 @@ enum SaveResumeTestJob {
                 let passed = await duplicate(folderURL, guest)
                 await finish(passed)
             }
+            if arguments.contains("--test-microphone-off") {
+                await finish(await microphoneOff(folder: folderURL, guest: guest))
+            }
             if arguments.contains("--test-microphone") {
                 let heard = await microphone(folder: folderURL, guest: guest)
                 await finish(heard)
@@ -963,6 +966,58 @@ enum SaveResumeTestJob {
         check("it came up on the virtio disk", manager.diskSwitchResult == "switched")
         await shutDown(manager)
         return manager.diskSwitchResult == "switched"
+    }
+
+    /// --test-microphone-off (2026-12-08, a Zoom meeting in Windows heard
+    /// nothing): the machine as every machine starts, without the Mac's
+    /// microphone. The start itself must say nothing about it; something in
+    /// the guest recording later must make Guest House say so, once. In
+    /// Windows only; a Linux machine must say nothing at all.
+    private static func microphoneOff(folder: URL, guest: GuestOS) async -> Bool {
+        let configuration = configuration(folder: folder, guest: guest)
+        check("the machine doesn't share the Mac's microphone", !configuration.sharesMicrophone)
+        let manager = VMManager()
+        guard await start(manager, configuration) else { return false }
+        guard let agent = manager.guestAgentSocketPath, await waitForAgent(agent, seconds: 600) else {
+            check("the guest agent answers", false); await shutDown(manager); return false
+        }
+        try? await Task.sleep(for: .seconds(Int(MicrophoneOffWatch.quietAfterStart) + 5))
+        check("nothing was said about the microphone at the start", !manager.microphoneNoticeSaid)
+        print("== Recording in the guest")
+        let recorded: String?
+        if guest == .windows {
+            // MCI, built into Windows, opens the default recording device.
+            recorded = await exec(agent, program: "powershell.exe", args: ["-NoProfile", "-Command", """
+                Add-Type -Namespace W -Name M -MemberDefinition '[DllImport("winmm.dll", CharSet = CharSet.Unicode)] public static extern int mciSendString(string c, System.Text.StringBuilder r, int n, System.IntPtr h);'
+                $a = [W.M]::mciSendString('open new type waveaudio alias rec', $null, 0, 0)
+                $b = [W.M]::mciSendString('record rec', $null, 0, 0)
+                Start-Sleep -Seconds 3
+                [void][W.M]::mciSendString('stop rec', $null, 0, 0)
+                [void][W.M]::mciSendString('close rec', $null, 0, 0)
+                "open $a record $b"
+                """])
+        } else {
+            recorded = await exec(agent, program: "/bin/sh", args: ["-c", """
+                U=$(id -u avmtest 2>/dev/null || ls /run/user | head -1)
+                N=$(getent passwd "$U" | cut -d: -f1)
+                runuser -u "$N" -- env XDG_RUNTIME_DIR=/run/user/$U timeout 3 pw-record /tmp/avm-mic-off.wav; echo "pw-record $?"; rm -f /tmp/avm-mic-off.wav
+                """])
+        }
+        print("   \(recorded ?? "no answer")")
+        var said = false
+        for _ in 0..<20 where !said {
+            try? await Task.sleep(for: .milliseconds(500))
+            said = manager.microphoneNoticeSaid
+        }
+        if guest == .windows {
+            check("Guest House said the microphone is off for this machine", said)
+        } else {
+            // Linux's sound server opens the microphone by itself as the
+            // desktop starts, so nothing is said for Linux machines.
+            check("nothing is said for a Linux machine", !said)
+        }
+        await shutDown(manager)
+        return ok
     }
 
     private static func microphone(folder: URL, guest: GuestOS) async -> Bool {

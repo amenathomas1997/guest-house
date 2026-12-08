@@ -53,6 +53,7 @@ let package = Package(
                 "AVM/QuietFailureLogic.swift",
                 "AVM/ProblemReportLogic.swift",
                 "AVM/InstallWedgeLogic.swift",
+                "AVM/MicrophoneOffLogic.swift",
                 "AVM/RemoteDesktopAddress.swift",
                 // For its file and checksum patterns (2026-10-30).
                 "views/LinuxISODownload.swift",

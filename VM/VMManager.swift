@@ -482,6 +482,12 @@ final class VMManager: ObservableObject {
     // MARK: Private — QEMU process
 
     private var qemuProcess: Process?
+    /// When this run's QEMU started, and whether the microphone-off notice
+    /// was said in it (2026-12-08, MicrophoneOffLogic.swift).
+    private var qemuStartedAt: Date?
+    private var microphoneWatch = MicrophoneOffWatch()
+    /// For --test-microphone-off.
+    var microphoneNoticeSaid: Bool { microphoneWatch.spoken }
     /// QEMU's pid while it runs, for the helper to check it's the one
     /// listening on a machine's socket (2026-10-28); 0 when there's none.
     var qemuPID: Int { Int(qemuProcess?.processIdentifier ?? 0) }
@@ -3214,6 +3220,7 @@ final class VMManager: ObservableObject {
                 Task { @MainActor [weak self] in
                     self?.appendConsole("QEMU: \(text)")
                     if text.contains("usb-camera:") { self?.announceCamera(text) }
+                    if text.contains(MicrophoneOffWatch.marker) { self?.microphoneWithoutSource(text) }
                 }
             }
         }
@@ -3235,6 +3242,8 @@ final class VMManager: ObservableObject {
         }
 
         qemuProcess = process
+        qemuStartedAt = Date()
+        microphoneWatch = MicrophoneOffWatch()
         avmLog("launchQEMU: QEMU process started, pid=\(process.processIdentifier)")
         appendConsole("Guest House: QEMU process started (pid \(process.processIdentifier)).\n")
     }
@@ -6089,6 +6098,20 @@ extension VMManager {
 extension VMManager {
     /// Says what QEMU's camera reports: the camera light is something a
     /// VoiceOver user can't see, so on and off are spoken too.
+    /// Something in the guest opened a microphone this machine has no
+    /// source for (2026-12-08: a Zoom meeting in Windows heard nothing).
+    func microphoneWithoutSource(_ text: String) {
+        // Windows only: Linux's sound server opens the microphone by itself
+        // when the desktop starts (Debian, 2:20 after the start in
+        // --test-microphone-off), which can't be told from a recording.
+        guard let configuration = activeConfiguration, configuration.guestOS == .windows,
+              let started = qemuStartedAt else { return }
+        guard microphoneWatch.shouldSpeak(text, secondsSinceStart: Date().timeIntervalSince(started),
+                                          microphoneShared: configuration.sharesMicrophone) else { return }
+        avmLog("microphone: \(configuration.name) tried to record with the Mac's microphone not shared; said so")
+        Announcer.shared.announce(MicrophoneOffWatch.words(machine: configuration.name, guest: configuration.guestOS.displayName), tone: .failure)
+    }
+
     func announceCamera(_ text: String) {
         let machine = activeConfiguration?.name ?? "The machine"
         if text.contains("camera access was not allowed") {
