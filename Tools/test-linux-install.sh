@@ -52,7 +52,8 @@ info() { echo "   $1"; }
 fail() {
     echo "FAILED: $1"
     if [ $# -ge 2 ]; then echo "Next: $2"; fi
-    command -v say >/dev/null && say "The $GUEST install test failed." || true
+    # A minute at most (2026-12-09): with the Mac's sound output not answering, say waited without end and the script with it.
+    command -v say >/dev/null && perl -e 'alarm shift; exec @ARGV' 60 say "The $GUEST install test failed." || true
     exit 1
 }
 
@@ -72,6 +73,15 @@ APP="$AVM_COPY"
 WORK="$HOME/Library/Caches/AVM-build/$GUEST-test-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$WORK"
 chmod 700 "$WORK"
+# 2026-12-09, tenth audit #6.16 (and the audit of 2026-11-05, #29): until
+# this install has passed, the folder holds a file saying it is unfinished.
+# Tools/run-all-tests.sh takes the newest folder of this name for its test
+# machine: it took one still installing, failed on the locked disk, and its
+# clean-up then stopped this QEMU an hour into its run; and it took an
+# install that had failed, kept here under the same name. It leaves a
+# folder with this file alone.
+UNFINISHED="$WORK/.avm-install-unfinished"
+echo "This install has not passed. Tools/run-all-tests.sh does not use the machine while this file is here." > "$UNFINISHED"
 QMP="$WORK/qmp.sock"
 QEMU_PID=""
 RESULT=1
@@ -112,7 +122,16 @@ PY
         for _ in $(seq 1 24); do kill -0 "$QEMU_PID" 2>/dev/null || break; sleep 5; done
     fi
     [ -n "$QEMU_PID" ] && kill -0 "$QEMU_PID" 2>/dev/null && kill "$QEMU_PID" 2>/dev/null || true
-    if [ "$RESULT" = "0" ] && [ "$KEEP" = "0" ]; then rm -rf "$WORK"; else echo "   The test machine is kept in $WORK"; fi
+    if [ "$RESULT" = "0" ] && [ "$KEEP" = "0" ]; then
+        rm -rf "$WORK"
+    elif [ "$RESULT" = "0" ]; then
+        # Passed and kept: from now on it is a test machine (tenth audit #6.16).
+        rm -f "$UNFINISHED"
+        echo "   The test machine is kept in $WORK"
+    else
+        echo "   The test machine is kept in $WORK"
+        echo "   It is marked unfinished, so Tools/run-all-tests.sh will not take it for its test machine."
+    fi
 }
 trap cleanup EXIT
 
@@ -293,7 +312,10 @@ echo "$DESKTOP" | grep -q "spice-vdagent running" && CLIPBOARD="yes"
 # Up to 30 seconds for it to open.
 if [ "$CLIPBOARD" = "no" ]; then
     for _ in $(seq 1 15); do
-        OPEN=$(python3 -I - "$QMP" <<'PY' 2>/dev/null
+        # "|| true" (2026-12-09, tenth audit #6.15): under set -e, one
+        # refused or slow answer ended the script on the first of these
+        # fifteen tries, with no FAILED line to say why.
+        OPEN=$(python3 -I - "$QMP" <<'PY' 2>/dev/null || true
 import json, socket, sys
 s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect(sys.argv[1]); f = s.makefile("rw")
 f.readline(); f.write('{"execute":"qmp_capabilities"}\n'); f.flush(); f.readline()
@@ -326,4 +348,4 @@ ELAPSED=$(( ($(date +%s) - START) / 60 ))
 echo; echo "PASSED: $GUEST installed in $ELAPSED minutes."
 echo "$DESKTOP" | grep -q "orca running" || echo "   NOT CHECKED  Orca running: SELinux hides it from the guest agent."
 echo "$DESKTOP" | grep -q "session none" && echo "   NOT CHECKED  the sign-in: SELinux hides it from the guest agent."
-command -v say >/dev/null && say "The $GUEST install test passed." || true
+command -v say >/dev/null && perl -e 'alarm shift; exec @ARGV' 60 say "The $GUEST install test passed." || true

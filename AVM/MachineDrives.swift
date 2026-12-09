@@ -166,7 +166,10 @@ final class DiskUsage: ObservableObject {
             if let file,
                let data = try? Data(contentsOf: file),
                let saved = try? JSONDecoder().decode([Saved].self, from: data) {
-                read = saved.map { DiskWatch.Drive(name: $0.name, used: $0.used, total: $0.total) }
+                // Only figures a drive can have (2026-12-09, tenth audit
+                // #1.1): a file written before the check was added may hold
+                // a guest's figure that ends the app when it's rounded.
+                read = saved.map { DiskWatch.Drive(name: $0.name, used: $0.used, total: $0.total) }.filter { $0.isPlausible }
             } else {
                 read = []
             }
@@ -180,12 +183,24 @@ final class DiskUsage: ObservableObject {
     }
 
     func note(_ drives: [DiskWatch.Drive], machine: UUID, folder: URL) {
+        // Never a figure a drive can't have (2026-12-09, tenth audit #1.1).
+        let drives = drives.filter { $0.isPlausible }
         guard known[machine] != drives else { return }
         known[machine] = drives
-        if let data = try? JSONEncoder().encode(drives.map { Saved(name: $0.name, used: $0.used, total: $0.total) }) {
-            try? data.write(to: folder.appendingPathComponent(DiskWatch.usageFileName), options: .atomic)
+        // Written off the main thread (tenth audit #1.21): the folder may
+        // be on a share that has gone, and this is called from the disk
+        // watch, which has to stay able to say so. One after another, so
+        // an older figure can't land over a newer one.
+        let saved = drives.map { Saved(name: $0.name, used: $0.used, total: $0.total) }
+        let file = folder.appendingPathComponent(DiskWatch.usageFileName)
+        Self.writes.async {
+            guard let data = try? JSONEncoder().encode(saved) else { return }
+            try? data.write(to: file, options: .atomic)
         }
     }
+
+    /// Where the figures are written and removed, in order.
+    private static let writes = DispatchQueue(label: "avm.disk-usage", qos: .utility)
 
     /// What a machine's disks take on the Mac: only what has been written, as they
     /// grow as they're used. Nil when they can't be read, such as on a drive that
@@ -207,7 +222,11 @@ final class DiskUsage: ObservableObject {
     /// The disk changed size, so the figures are old.
     func forget(machine: UUID, folder: URL) {
         known[machine] = []
-        try? FileManager.default.removeItem(at: folder.appendingPathComponent(DiskWatch.usageFileName))
+        // After any write still waiting, and off the main thread too
+        // (2026-12-09, tenth audit #1.21). Nothing reads the file again
+        // in this run: the empty list above answers for it.
+        let file = folder.appendingPathComponent(DiskWatch.usageFileName)
+        Self.writes.async { try? FileManager.default.removeItem(at: file) }
     }
 }
 
@@ -249,7 +268,13 @@ extension VMManager {
             AVMLog.write("Guest House: finishDiskChanges - drive C: \(answer?.word ?? "no answer")")
             switch answer?.word {
             case "extended":
-                Announcer.shared.announce("\(machine)'s drive C is now \(answer?.detail ?? "") gigabytes.", tone: .success)
+                // Only a size (2026-12-09, tenth audit #1.16): the guest's
+                // text after the bar was said whole.
+                if let size = DiskWatch.size(fromDetail: answer?.detail ?? "") {
+                    Announcer.shared.announce("\(machine)'s drive C is now \(size) gigabytes.", tone: .success)
+                } else {
+                    Announcer.shared.announce("\(machine)'s drive C has taken the new space.", tone: .success)
+                }
             // Already all of it (2026-11-09, third audit of the day #18): a
             // restore point from after the disk was grown and extended put
             // the partition back whole, and "a partition is in the way" was
@@ -257,9 +282,9 @@ extension VMManager {
             case "same":
                 break
             case "blocked":
-                Announcer.shared.announce("\(machine)'s drive C couldn't take the new space: a partition after it is in the way. The README's section on making a disk larger says what to do next.", tone: .failure)
+                Announcer.shared.announce("\(machine)'s drive C couldn't take the new space: a partition after it is in the way. Next: choose Help, then Report a Problem; don't delete partitions yourself.", tone: .failure)
             default:
-                Announcer.shared.announce("\(machine)'s drive C couldn't take the new space. A partition may be in the way. The README's section on making a disk larger says what to do next.", tone: .failure)
+                Announcer.shared.announce("\(machine)'s drive C couldn't take the new space. A partition may be in the way. Next: choose Help, then Report a Problem; don't delete partitions yourself.", tone: .failure)
             }
             storeDiskChange(configuration) { $0.extendDriveC = nil }
         }
@@ -274,8 +299,15 @@ extension VMManager {
             AVMLog.write("Guest House: finishDiskChanges - second drive: \(answer?.word ?? "no answer")")
             switch answer?.word {
             case "ready":
-                let place = configuration.guestOS == .windows ? "drive \(answer?.detail ?? "")" : "the folder \(answer?.detail ?? "")"
-                Announcer.shared.announce("\(machine)'s second drive is ready, as \(place), with \(size) gigabytes.", tone: .success)
+                // Only a drive letter, or Guest House's own folder (2026-12-09,
+                // tenth audit #1.16): the guest's text after the bar was
+                // said whole.
+                let detail = answer?.detail ?? ""
+                let place = configuration.guestOS == .windows
+                    ? DiskWatch.driveLetter(fromDetail: detail).map { "drive \($0)" }
+                    : DiskWatch.linuxFolder(fromDetail: detail).map { "the folder \($0)" }
+                let asPlace = place.map { ", as " + $0 } ?? ""
+                Announcer.shared.announce("\(machine)'s second drive is ready\(asPlace), with \(size) gigabytes.", tone: .success)
                 storeDiskChange(configuration) { $0.secondDriveNeedsFormat = nil }
             case "already":
                 if needsFormat { storeDiskChange(configuration) { $0.secondDriveNeedsFormat = nil } }
@@ -293,7 +325,7 @@ extension VMManager {
             case "lostfs":
                 Announcer.shared.announce("\(machine)'s second drive has no file system any more, so it can't be mounted. Guest House doesn't format a drive that had one. Next: go back to a restore point from before, or format it in \(machine) yourself.", tone: .failure)
             default:
-                Announcer.shared.announce("\(machine)'s second drive couldn't be made ready. Guest House tries again at its next Start.", tone: .failure)
+                Announcer.shared.announce("\(machine)'s second drive couldn't be made ready. Guest House tries again at its next Start. Next: shut \(machine) down and start it again.", tone: .failure)
             }
         }
     }

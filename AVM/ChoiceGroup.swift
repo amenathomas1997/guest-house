@@ -18,5 +18,21 @@ extension View {
             .labelsHidden()
             .fixedSize()
             .accessibilityHint(hint)
+            // 2026-12-09, WCAG audit F4 (3.3.2): the same words as its help
+            // tag, for people who don't use VoiceOver.
+            .help(hint)
+    }
+
+    /// The same, with its name shown above it (2026-12-09, WCAG audit F5,
+    /// 3.3.2 and 2.4.6): on screen a pop-up showed only its chosen value,
+    /// "Both ears" say, with nothing saying what it chose. Pass the
+    /// Picker's own title: VoiceOver has the name from the Picker, so the
+    /// shown words are hidden from it and not read twice.
+    func choicePopUp(_ hint: String, shows label: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .accessibilityHidden(true)
+            choicePopUp(hint)
+        }
     }
 }

@@ -140,6 +140,42 @@ struct SettingsView: View {
     /// the running machine.
     private var startedMeanwhile: Bool { MachineSessions.shared.session(for: saved.id) != nil }
 
+    /// Said once, and shown in the status line (2026-12-09, WCAG audit F7).
+    /// `shown` when the screen should hold more than the voice says, such
+    /// as each disk's result after a check of two.
+    private func say(_ message: String, _ tone: Announcer.Tone, shown: String? = nil) {
+        shownStatus = StatusLine.Message(shown ?? message, tone)
+        Announcer.shared.announce(message, tone: tone)
+    }
+
+    /// Why this machine's disk can't be taken up now, if it can't: a copy
+    /// of it (MachineArchiveController's busyMessage), or Guest House's
+    /// own work on its disk.
+    /// 2026-12-09, review of the tenth audit's fixes: the disk work too
+    /// (MachineArchive.diskWorkProblem: a restore, a reinstall's
+    /// preparation, DiskBusy). This asked only about copies, so in one
+    /// Settings sheet Reinstall Windows, a Save that makes the disk larger
+    /// or Save a Restore Point could begin on a disk Check the Disk was
+    /// still repairing. Every caller asks before it marks the disk itself,
+    /// so none is refused by its own work.
+    private func busyNow(diskWorkToo: Bool = true) -> String? {
+        MachineArchiveController.shared.busyMessage(for: saved)
+            ?? (diskWorkToo ? MachineArchive.diskWorkProblem(for: saved) : nil)
+    }
+
+    /// MachineArchiveController's refusesWhileBusy, shown as well as said.
+    private func refusedWhileBusy(diskWorkToo: Bool = true) -> Bool {
+        guard let busy = busyNow(diskWorkToo: diskWorkToo) else { return false }
+        say(busy, .failure)
+        return true
+    }
+
+    /// An error's own words as a sentence, then what to do next (2026-12-09,
+    /// WCAG audit W4, 3.3.3), unless the error's words already say that.
+    private func reason(_ error: Error, next: String? = nil) -> String {
+        reasonSentence(error, next: next)
+    }
+
     // MARK: - State
 
     @State private var vmName: String = ""
@@ -148,9 +184,12 @@ struct SettingsView: View {
     @State private var diskSizeGB: Int = 64
     @State private var addSecondDrive = false
     @State private var secondDriveSize = 100
-    @State private var validationErrors: [String] = []
     @State private var isSaving = false
-    @State private var saveMessage: String? = nil
+    // 2026-12-09, WCAG audit F7 (4.1.3, 3.3.1): what was last said, shown
+    // above the buttons, where it stays whatever is scrolled. A refusal
+    // was a line at the top of the page, often scrolled away, and most
+    // results (the disk check, restore points, Reinstall) were only spoken.
+    @State private var shownStatus: StatusLine.Message?
     @State private var usbMode: USBPlugMode = .ask
     @State private var rememberedDevices: [RememberedUSBDevice] = []
     /// The list as it was when the sheet opened, to tell whether the user
@@ -195,53 +234,56 @@ struct SettingsView: View {
             ScrollView {
             VStack(spacing: 24) {
                 Text(category.title)
-                    .font(.largeTitle)
+                    .font(TextSize.font(.largeTitle))
                     .accessibilityLabel("Settings: \(category.title)")
                     .accessibilityAddTraits(.isHeader)
 
-                // Whatever category is showing: a refusal or a save's answer
-                // may be about another one.
-                if let saveMessage {
-                    Text(saveMessage)
-                        .foregroundStyle(.green)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal)
+                // 2026-12-09, WCAG audit F11 (1.4.8): from the leading edge.
+                // A paragraph is now at most 80 characters wide, and a
+                // section that narrow would otherwise sit in the middle.
+                VStack(alignment: .leading, spacing: 24) {
+                    categoryContent
                 }
-                if !validationErrors.isEmpty {
-                    VStack(alignment: .leading, spacing: 4) {
-                        ForEach(validationErrors, id: \.self) { error in
-                            Text(error)
-                                .foregroundStyle(.red)
-                                .fixedSize(horizontal: false, vertical: true)
-                                .accessibilityLabel("Error: \(error)")
-                        }
-                    }
-                    .accessibilityElement(children: .combine)
-                    .padding(.horizontal)
-                }
-
-                categoryContent
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .padding(32)
             }
             Divider()
-            // Actions
-            HStack(spacing: 16) {
-                Button("Close") {
-                    dismiss()
+            VStack(spacing: 8) {
+                // Whatever category is showing: a refusal or a save's answer
+                // may be about another one (F7, above; F2: an error is the
+                // word Error and a symbol, in the primary colour, not red
+                // text).
+                if let shownStatus {
+                    StatusLine(shownStatus)
+                        .padding(.horizontal, 32)
                 }
-                // True of the backup folder too (2026-11-09, third audit of the
-                // day #33): that one is saved when it's chosen.
-                .accessibilityHint("Closes settings. Changes not yet saved are dropped. Two are saved at once: the backup folder when it's chosen, and a disk size corrected to what's on disk when settings open.")
-                .keyboardShortcut(.escape, modifiers: [])
+                // Actions
+                HStack(spacing: 16) {
+                    Button("Close") {
+                        dismiss()
+                    }
+                    // True of the backup folder too (2026-11-09, third audit of the
+                    // day #33): that one is saved when it's chosen.
+                    .hintAndHelp("Closes settings. Changes not yet saved are dropped. Two are saved at once: the backup folder when it's chosen, and a disk size corrected to what's on disk when settings open.")
+                    .keyboardShortcut(.escape, modifiers: [])
 
-                Button(isSaving ? "Saving..." : "Save Settings") {
-                    saveSettings()
+                    // 2026-12-09, WCAG audit F6 (2.5.3): the spoken name has the
+                    // shown words; it showed "Saving..." and said "Saving,
+                    // please wait".
+                    Button(isSaving ? "Saving, please wait…" : "Save Settings") {
+                        saveSettings()
+                    }
+                    .disabled(isSaving)
+                    .accessibilityLabel(isSaving ? "Saving, please wait" : "Save Settings")
+                    .accessibilityHint("Saves your changes.")
+                    .keyboardShortcut(.return, modifiers: .command)
                 }
-                .disabled(isSaving)
-                .accessibilityLabel(isSaving ? "Saving, please wait" : "Save Settings")
-                .accessibilityHint("Saves your changes.")
-                .keyboardShortcut(.return, modifiers: .command)
+                // F4 (3.3.2): what Close drops was only in its hint, which
+                // still says it, so VoiceOver isn't given it twice.
+                Text("Close drops changes not yet saved.")
+                    .font(TextSize.font(.callout))
+                    .accessibilityHidden(true)
             }
             .padding(.vertical, 14)
         }
@@ -308,7 +350,7 @@ struct SettingsView: View {
                 // VoiceOver read the two as plain text and a field it
                 // didn't clearly call a text field. Its hint says to type.
                 Text("Virtual Machine Name")
-                    .font(.headline)
+                    .font(TextSize.font(.headline))
                     .accessibilityHidden(true)
                 TextField("Virtual machine name", text: $vmName)
                     .textFieldStyle(.roundedBorder)
@@ -320,7 +362,7 @@ struct SettingsView: View {
             // CPU Count
             VStack(alignment: .leading, spacing: 6) {
                 Text("CPU Cores: \(cpuCount)")
-                    .font(.headline)
+                    .font(TextSize.font(.headline))
                     .accessibilityLabel("CPU cores: \(cpuCount)")
                 // Labelled once (2026-10-26, accessibility audit): SwiftUI
                 // speaks a stepper's hidden title and then its
@@ -328,40 +370,51 @@ struct SettingsView: View {
                 // the label is now the title. accessibilityValue went:
                 // SwiftUI on macOS doesn't pass it on for a stepper, which
                 // VoiceOver reads as its number, so the unit is in the label.
+                // 2026-12-09, WCAG audit F4 (3.3.2, 3.3.5): each stepper's
+                // limits, and when a change lands, are shown under it. They
+                // were only in its hint, which still says them (FieldRule
+                // is hidden from VoiceOver).
+                let coreLimits = isRunning ? timingSentence : "Minimum 2, maximum \(maxCPUCount). \(timingSentence)"
                 Stepper(value: $cpuCount, in: 2...maxCPUCount) { Text("CPU cores") }
                     .labelsHidden()
                     .disabled(isRunning)
-                    .accessibilityHint(isRunning ? timingSentence : "Adjust with arrow keys. Minimum 2, maximum \(maxCPUCount). \(timingSentence)")
+                    .accessibilityHint(isRunning ? timingSentence : "Adjust with arrow keys. \(coreLimits)")
+                FieldRule(coreLimits)
             }
 
             // Memory
             VStack(alignment: .leading, spacing: 6) {
                 Text("Memory: \(ramSizeGB) GB")
-                    .font(.headline)
+                    .font(TextSize.font(.headline))
                     .accessibilityLabel("Memory: \(ramSizeGB) gigabytes")
+                let memoryLimits = isRunning ? timingSentence : "Minimum 4 GB, maximum \(maxMemoryInGB) GB. \(timingSentence)"
                 Stepper(value: $ramSizeGB, in: 4...maxMemoryInGB, step: 2) { Text("Memory in gigabytes") }
                     .labelsHidden()
                     .disabled(isRunning)
-                    .accessibilityHint(isRunning ? timingSentence : "Adjust with arrow keys. Minimum 4 GB, maximum \(maxMemoryInGB) GB. \(timingSentence)")
+                    .accessibilityHint(isRunning ? timingSentence : "Adjust with arrow keys. \(memoryLimits)")
+                FieldRule(memoryLimits)
             }
 
             // Disk Size: grow only, stopped VMs only.
             VStack(alignment: .leading, spacing: 6) {
                 Text("Disk Size: \(diskSizeGB) GB")
-                    .font(.headline)
+                    .font(TextSize.font(.headline))
                     .accessibilityLabel("Disk size: \(diskSizeGB) gigabytes")
+                // 2026-12-09, WCAG audit W6 (3.2.4): "Shut down", the name the
+                // Virtual Machines list uses, wherever this file said "Stop"
+                // for the normal end of a machine.
                 if isRunning {
-                    Text("Stop \(guest) to make the disk larger.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("Shut down \(guest) to make the disk larger.")
+                        .explanation()
                 } else if diskGrowthCeilingGB <= currentDiskGB {
                     Text("There isn't enough free space on your Mac to make the disk larger.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .explanation()
                 } else {
+                    let diskLimits = "The disk can grow but never shrink. Minimum \(currentDiskGB) GB, maximum \(diskGrowthCeilingGB) GB. \(diskGrowthFollowUp)"
                     Stepper(value: $diskSizeGB, in: currentDiskGB...diskGrowthCeilingGB, step: 10) { Text("Disk size in gigabytes") }
                         .labelsHidden()
-                        .accessibilityHint("Adjust with arrow keys. The disk can grow but never shrink. Minimum \(currentDiskGB) GB, maximum \(diskGrowthCeilingGB) GB. \(diskGrowthFollowUp)")
+                        .accessibilityHint("Adjust with arrow keys. \(diskLimits)")
+                    FieldRule(diskLimits)
                 }
             }
 
@@ -376,24 +429,24 @@ struct SettingsView: View {
     private var secondDriveControls: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Second Drive")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             let most = max(0, diskGrowthCeilingGB - currentDiskGB)
             if let size = saved.secondDriveGB {
                 Text("\(size) GB. It goes back with restore points, and it's copied with this machine. It can't be removed yet, except by deleting the machine.")
-                    .font(.caption)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .explanation()
             } else if isRunning {
-                Text("Stop \(guest) to add a second drive.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text("Shut down \(guest) to add a second drive.")
+                    .explanation()
             } else if most < 10 {
                 Text("There isn't enough free space on your Mac to add a second drive.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .explanation()
             } else {
+                // F4: that it can't be removed is shown, not only hinted.
+                let secondDriveNote = "\(guest) gets a new, empty drive the next time it starts. It can't be removed yet, except by deleting the machine."
                 Toggle("Add a second drive", isOn: $addSecondDrive)
-                    .accessibilityHint("\(guest) gets a new, empty drive the next time it starts. It can't be removed yet, except by deleting the machine.")
+                    .accessibilityHint(secondDriveNote)
+                FieldRule(secondDriveNote)
                 if addSecondDrive {
                     Text("Size: \(secondDriveSize) GB")
                         .accessibilityLabel("Size: \(secondDriveSize) gigabytes")
@@ -404,6 +457,7 @@ struct SettingsView: View {
                         // day #13): the seed of 100 stood above it, the control
                         // read 100, and the drive was made at the maximum.
                         .onAppear { if secondDriveSize > most { secondDriveSize = most } }
+                    FieldRule("Minimum 10 GB, maximum \(most) GB.")
                 }
             }
         }
@@ -414,14 +468,12 @@ struct SettingsView: View {
     private var printersSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Printers")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Add my Mac's printers to \(guest)", isOn: $sharePrinters)
                 .accessibilityHint("When on, each Start adds your Mac's network printers in \(guest)")
             Text("Network printers your Mac uses appear in \(guest) with (Mac) after their names, ready to print with no driver to install. A printer plugged into your Mac by USB isn't included; attach it to \(guest) with Attach USB Device.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -431,14 +483,15 @@ struct SettingsView: View {
     private var windowSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Window")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Start without a window", isOn: $noWindow)
                 .accessibilityHint("When on, \(guest) runs in the background after Start; Enter in its row opens its window")
-            Text("For a machine you reach over the network or with avmctl, or one that just needs to run. Its sound still plays. The clipboard, shared folder and keyboard for Windows join it once its window opens.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            // 2026-12-09, WCAG audit F19 (3.1.3, 3.1.4): technical names are
+            // said in plain words, here and below, or explained where the
+            // name itself is needed.
+            Text("For a machine you reach over the network or from the command line (the avmctl command), or one that just needs to run. Its sound still plays. The clipboard, shared folder and keyboard for Windows join it once its window opens.")
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -448,14 +501,12 @@ struct SettingsView: View {
     private var templateSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Template")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Use as a template", isOn: $isTemplate)
                 .accessibilityHint("When on, this machine stays as it is, and its row makes new machines from it instead of starting it")
             Text("Set up a machine the way you like, with your screen reader and apps, then make it a template: each new machine from it starts out just like it.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -465,36 +516,42 @@ struct SettingsView: View {
     private var soundSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Sound")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
-            Picker("Sound", selection: $soundSmoothness) {
+            // 2026-12-09, WCAG audit F5: the last pop-up with no name of its
+            // own on screen; "Sound" above it is the section's heading.
+            Picker("Sound smoothness", selection: $soundSmoothness) {
                 ForEach(SoundSmoothness.allCases) { choice in
                     Text(choice.title).tag(choice)
                 }
             }
-            .choicePopUp("Chooses between hearing speech from \(guest) sooner and sound that doesn't crackle when your Mac is busy")
+            .choicePopUp("Chooses between hearing speech from \(guest) sooner and sound that doesn't crackle when your Mac is busy", shows: "Sound smoothness")
             Text("If sound or speech from \(guest) crackles, choose Smoothest. Fastest gets speech to you about 40 milliseconds sooner, but can crackle while your Mac is busy. Takes effect at the next Start.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
             // One ear, and this machine's volume (2026-11-01). macOS machines
             // run in Apple's framework, which has no such control.
             if configuration.guestOS != .macOS {
+                // 2026-12-09, WCAG audit F5 (3.3.2, 2.4.6): this pop-up, Sound
+                // Output and Back up had no name on screen, only their
+                // chosen values, and the slider's value was VoiceOver's alone.
                 Picker("Hear \(guest) in", selection: $soundEar) {
                     ForEach(SoundEar.allCases) { choice in
                         Text(choice.title).tag(choice)
                     }
                 }
-                .choicePopUp("Puts this machine's sound in one ear, so its screen reader and VoiceOver don't talk over each other. It changes as soon as you save, even while \(guest) is running.")
-                Slider(value: $soundVolume, in: 0...100, step: 5) {
-                    Text("\(guest)'s volume")
+                .choicePopUp("Puts this machine's sound in one ear, so its screen reader and VoiceOver don't talk over each other. It changes as soon as you save, even while \(guest) is running.", shows: "Hear \(guest) in")
+                HStack(spacing: 12) {
+                    Slider(value: $soundVolume, in: 0...100, step: 5) {
+                        Text("\(guest)'s volume")
+                    }
+                    .accessibilityValue("\(Int(soundVolume)) percent")
+                    .hintAndHelp("This machine's sound only. It changes as soon as you save.")
+                    Text("\(Int(soundVolume)) percent")
+                        .monospacedDigit()
+                        .accessibilityHidden(true)
                 }
-                .accessibilityValue("\(Int(soundVolume)) percent")
-                .accessibilityHint("This machine's sound only. It changes as soon as you save.")
                 Text("With headphones, choose one ear here, then keep VoiceOver in the other, with VoiceOver Audio Split or your Mac's sound balance.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .explanation()
             }
             // Sound Output (2026-10-30, SoundOutputDevices.swift).
             Picker("Sound Output", selection: $soundOutputUID) {
@@ -506,15 +563,13 @@ struct SettingsView: View {
                     Text("\(soundOutputName ?? "Chosen output") (not connected now)").tag(Optional(uid))
                 }
             }
-            .choicePopUp("Chooses where sound from \(guest) plays: the same output as the Mac, or one of its own, such as headphones")
+            .choicePopUp("Chooses where sound from \(guest) plays: the same output as the Mac, or one of its own, such as headphones", shows: "Sound Output")
             .onChange(of: soundOutputUID) { uid in
                 if let uid, let device = soundOutputs.first(where: { $0.uid == uid }) { soundOutputName = device.name }
             }
             .onAppear { soundOutputs = SoundOutputDevices.list() }
             Text("To keep \(guest)'s screen reader apart from VoiceOver, play \(guest) through its own output, headphones say, and leave the Mac's on the speakers. When the chosen output isn't connected, \(guest) plays through the Mac's. Takes effect at the next Start.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -524,15 +579,15 @@ struct SettingsView: View {
     private var microphoneSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Microphone")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Let \(guest) use your Mac's microphone", isOn: $shareMicrophone)
                 .disabled(isRunning)
                 .accessibilityHint(isRunning ? timingSentence : "When on, \(guest) hears your Mac's microphone while an app in it records")
+            // F4: why it's dimmed is shown too (its hint says the same).
+            if isRunning { FieldRule(timingSentence) }
             Text("For dictation, calls and recordings in \(guest). The microphone is only open while something in \(guest) records, and macOS asks once for permission. Takes effect at the next Start.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -542,15 +597,14 @@ struct SettingsView: View {
     private var cameraSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Camera")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Let \(guest) use your Mac's camera", isOn: $shareCamera)
                 .disabled(isRunning)
                 .accessibilityHint(isRunning ? timingSentence : "When on, \(guest) has a camera that shows what your Mac's camera sees, while an app in it uses it")
+            if isRunning { FieldRule(timingSentence) }
             Text("For video calls and apps that read with the camera in \(guest), where it's called Mac Camera. Your Mac's camera is only on while an app in \(guest) uses it, and Guest House says when it turns on and off. macOS asks once for permission. Takes effect at the next Start.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -561,21 +615,18 @@ struct SettingsView: View {
         if (configuration.guestOS.isLinux && VMManager.supports3D) || (configuration.guestOS == .windows && VMManager.supportsWindows3D) {
             VStack(alignment: .leading, spacing: 6) {
                 Text(configuration.guestOS == .windows ? "3D Graphics (Experimental)" : "3D Graphics")
-                    .font(.headline)
+                    .font(TextSize.font(.headline))
                     .accessibilityAddTraits(.isHeader)
                 Toggle("Draw \(guest) with your Mac's graphics chip\(configuration.guestOS == .windows ? ", experimental" : "")", isOn: $gpu3D)
                     .disabled(isRunning)
-                    .accessibilityHint(isRunning ? timingSentence : "When on, \(guest)'s desktop and 3D apps use your Mac's GPU")
+                    .accessibilityHint(isRunning ? timingSentence : "When on, \(guest)'s desktop and 3D apps use your Mac's graphics chip")
+                if isRunning { FieldRule(timingSentence) }
                 if configuration.guestOS == .windows {
-                    Text("Experimental. Lets Windows apps that use Direct3D 11 draw with your Mac's graphics chip. The driver is still unstable, so don't turn this on for a machine you rely on. Guest House takes a restore point first, then installs the driver the next time \(guest) starts, and asks you to restart it. While it's on, \(guest) can't be saved with its apps open.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Text("Experimental. Lets Windows apps that need 3D graphics (Direct3D 11) draw with your Mac's graphics chip. The driver is still unstable, so don't turn this on for a machine you rely on. Guest House saves a restore point first, then installs the driver the next time \(guest) starts, and asks you to restart it. While it's on, \(guest) can't be saved with its apps open.")
+                        .explanation()
                 } else {
-                    Text("Makes \(guest)'s desktop smoother and lets apps that need 3D run. While it's on, \(guest) can't be saved with its apps open, and restore points are taken with \(guest) stopped: QEMU can't save 3D graphics yet. Takes effect at the next Start.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    Text("Makes \(guest)'s desktop smoother and lets apps that need 3D run. While it's on, \(guest) can't be saved with its apps open, and restore points are saved with \(guest) shut down: a machine can't be saved with 3D graphics on yet. Takes effect at the next Start.")
+                        .explanation()
                 }
             }
             .padding(.horizontal)
@@ -587,13 +638,12 @@ struct SettingsView: View {
     private var clipboardSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Clipboard")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Share the clipboard with \(guest)", isOn: $shareClipboard)
                 .accessibilityHint("When on, text and images you copy on the Mac can be pasted in \(guest), and the other way round")
             Text("Copy on the Mac, enter \(guest), and paste. What you copy in \(guest) is ready to paste on the Mac straight away. Guest House never records what's copied.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -609,104 +659,158 @@ struct SettingsView: View {
         let guest = configuration.guestOS.displayName
         VStack(alignment: .leading, spacing: 6) {
             Text("Save with Open Apps")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             if saved.uses3D && VMManager.supports3D {
-                Text("Off while 3D Graphics is on: QEMU can't save 3D graphics yet. Shut \(guest) down instead; restore points can still be taken with it stopped.")
-                    .fixedSize(horizontal: false, vertical: true)
+                Text("Off while 3D Graphics is on: a machine can't be saved with 3D graphics on yet. Shut \(guest) down instead; restore points can still be saved while it's shut down.")
+                    .readableParagraph()
             } else if saved.usesVirtioDisk && saved.diskBusSwitch == nil {
-                Text("On. Save keeps \(guest) as it is, open apps and all, and restore points taken while it runs keep open apps too.")
-                    .fixedSize(horizontal: false, vertical: true)
+                Text("On. Save keeps \(guest) as it is, open apps and all, and restore points saved while it runs keep open apps too.")
+                    .readableParagraph()
             } else if saved.diskBusSwitch != nil {
                 Text(saved.usesVirtioDisk
                      ? "Turning on: the next Start of \(guest) finishes it."
                      : "Turning on: the next Start of \(guest) gets it ready, which takes a minute once \(guest) is up. The Start after that turns it on.")
-                    .fixedSize(horizontal: false, vertical: true)
+                    .readableParagraph()
             } else {
-                Text("Off for this machine, which was made before Guest House could save open apps. Turning it on moves its disk to a faster connection that QEMU can save. Guest House does it over the next two Starts, and switches back by itself if \(guest) doesn't start.")
-                    .fixedSize(horizontal: false, vertical: true)
+                Text("Off for this machine, which was made before Guest House could save open apps. Turning it on moves its disk to a faster kind of connection, one that can be saved. Guest House does it over the next two Starts, and switches back by itself if \(guest) doesn't start.")
+                    .readableParagraph()
                 Button("Turn On Save with Open Apps") {
                     var updated = saved
                     updated.diskBusSwitch = "pending"
                     vmStore.save(updated)
-                    Announcer.shared.announce("Save with open apps turns on over the next two Starts of \(guest).", tone: .info)
+                    say("Save with open apps turns on over the next two Starts of \(guest).", .info)
                 }
                 // The reason when dimmed (2026-10-29, sixth audit).
-                .accessibilityHint(isRunning
+                .hintAndHelp(isRunning
                     ? "Shut down \(guest) to turn this on"
                     : "Gets \(guest) ready at its next Start, and turns it on at the Start after")
                 .disabled(isRunning)
+                if isRunning { FieldRule("Shut down \(guest) to turn this on") }
             }
         }
         .padding(.horizontal)
     }
 
-    /// Automatic backups (2026-11-01, MachineBackups.swift).
     /// qemu-img check on a stopped machine's disks (2026-11-05, second audit):
     /// after a drive was pulled while the machine ran, the disk could be
     /// unopenable with nothing in Guest House to do about it.
     @State private var checkingDisk = false
     private var diskCheckSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("Disk Check").font(.headline).accessibilityAddTraits(.isHeader)
+            Text("Disk Check").font(TextSize.font(.headline)).accessibilityAddTraits(.isHeader)
             Text("If \(guest) won't start after a drive was disconnected or your Mac lost power, Guest House can check its disk and repair what it can.")
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                .explanation()
             Button(checkingDisk ? "Checking…" : "Check the Disk…") { checkDisk() }
                 .disabled(isRunning || checkingDisk || storageWatch.isMissing(saved))
-                .accessibilityHint(isRunning ? "Stop \(guest) first." : "Checks the disk's structure and offers to repair it. The machine's files inside aren't read.")
+                .hintAndHelp(isRunning ? "Shut down \(guest) first." : "Checks the disk's structure and offers to repair it. The machine's files inside aren't read.")
+            if isRunning { FieldRule("Shut down \(guest) first.") }
         }
         .padding(.horizontal)
     }
 
+    /// One disk's result: said by itself, and shown with the earlier ones.
+    /// 2026-12-09, review of the tenth audit's fixes: the line is an error
+    /// while any result in it is one, and the failures come first, so
+    /// "Error:" stands before a failure. It took the last result's tone, so
+    /// "couldn't be checked" followed by a second drive that is fine was
+    /// shown under the tick for success, with no "Error:".
+    private func sayResult(_ words: String, _ tone: Announcer.Tone, after earlier: inout [(words: String, failed: Bool)]) {
+        earlier.append((words: words, failed: tone == .failure))
+        let failures = earlier.filter { $0.failed }.map { $0.words }
+        let others = earlier.filter { !$0.failed }.map { $0.words }
+        // Said in its own tone; only the line as a whole takes the worst.
+        shownStatus = StatusLine.Message((failures + others).joined(separator: " "), failures.isEmpty ? tone : .failure)
+        Announcer.shared.announce(words, tone: tone)
+    }
+
     private func checkDisk() {
-        if MachineArchiveController.shared.refusesWhileBusy(saved) { return }
+        if refusedWhileBusy() { return }
         guard let dir = try? vmStore.vmDirectoryURL(for: saved) else { return }
         var disks = [dir.appendingPathComponent("disk.qcow2")]
         if let second = RestorePoints.secondDrive(dir) { disks.append(second) }
         checkingDisk = true
-        Announcer.shared.announce("Checking \(saved.name)'s disk. This can take a few minutes.", tone: .info)
+        say("Checking \(saved.name)'s disk. This can take a few minutes.", .info)
         Task { @MainActor in
             defer { checkingDisk = false }
+            // 2026-12-09, WCAG audit F7: each result is said once, as before,
+            // and the status line keeps them all: with a second drive, the
+            // first disk's result was gone when the second was said.
+            var results: [(words: String, failed: Bool)] = []
             for disk in disks {
                 let name = disk == disks.first ? "disk" : "second drive"
                 // Exit 0: fine. 1: couldn't check. 2: corrupt. 3: leaked clusters only.
                 let (status, output) = await RestorePoints.qemuImgStatus(["check", disk.path])
                 if status == 0 {
-                    Announcer.shared.announce("\(saved.name)'s \(name) is fine.", tone: .success)
+                    sayResult("\(saved.name)'s \(name) is fine.", .success, after: &results)
                     continue
                 }
                 if status == 1 {
-                    Announcer.shared.announce("\(saved.name)'s \(name) couldn't be checked. \(output.suffix(200))", tone: .failure)
+                    // 2026-12-09, WCAG audit F19 and W4 (3.3.1, 3.3.3): the
+                    // tool's own words go to the log. The last 200 characters
+                    // of them were read out, starting mid-word.
+                    AVMLog.write("Guest House: Disk check — \(name) of '\(saved.name)' couldn't be checked: \(output.trimmingCharacters(in: .whitespacesAndNewlines))")
+                    sayResult("\(saved.name)'s \(name) couldn't be checked. Next: make sure the drive it's kept on is connected, then choose Check the Disk again. Details are in the diagnostic log.", .failure, after: &results)
                     continue
                 }
-                if startedMeanwhile { Announcer.shared.announce("\(saved.name) started, so its disk wasn't repaired.", tone: .failure); return }
+                if startedMeanwhile { sayResult("\(saved.name) started, so its disk wasn't repaired. Next: shut it down, then choose Check the Disk again.", .failure, after: &results); return }
                 let alert = NSAlert()
                 alert.messageText = "Repair \(saved.name)'s \(name)?"
                 alert.informativeText = status == 3
-                    ? "The check found leaked space, which is harmless but wasted. Repairing it is safe."
+                    ? "The check found space that is set aside but not used, which is harmless but wasted. Repairing it is safe."
                     : "The check found damage. Repairing can recover the disk, but what was being written when the damage happened may be lost, and in rare cases the repair makes things worse. If you have a backup or restore point from before, that is the safer way back."
                 alert.alertStyle = .warning
                 alert.addButton(withTitle: "Cancel")
                 alert.addButton(withTitle: "Repair")
-                guard alert.runModal() == .alertSecondButtonReturn, !startedMeanwhile else { continue }
-                let (fixed, words) = await RestorePoints.qemuImgStatus(["check", "-r", status == 3 ? "leaks" : "all", disk.path])
+                // 2026-12-09, review of the tenth audit's fixes: a Cancel has
+                // its result too. With none, the status line went on showing
+                // "Checking … This can take a few minutes." after the check
+                // had ended, or only "disk is fine" over a second drive
+                // with damage left in it.
+                guard alert.runModal() == .alertSecondButtonReturn else {
+                    sayResult(status == 3
+                        ? "\(saved.name)'s \(name) has space that is set aside but not used, and wasn't repaired."
+                        : "\(saved.name)'s \(name) has damage, and wasn't repaired. Next: restore a backup or restore point from before, or choose Check the Disk again to repair it.",
+                        status == 3 ? .info : .failure, after: &results)
+                    continue
+                }
+                if startedMeanwhile { sayResult("\(saved.name) started, so its \(name) wasn't repaired. Next: shut it down, then choose Check the Disk again.", .failure, after: &results); return }
+                // 2026-12-09, tenth audit #1.5: a copy begun under the
+                // question; and the repair, minutes on a large disk, is
+                // marked (DiskBusy), so no backup, export, Start or Delete
+                // takes the disk part way through it. (Review: as a result,
+                // so the earlier disk's stays in the status line.)
+                if let busy = busyNow() {
+                    sayResult("\(saved.name)'s \(name) wasn't repaired. \(busy)", .failure, after: &results)
+                    return
+                }
+                let (fixed, words) = await DiskBusy.during(saved.id) {
+                    await RestorePoints.qemuImgStatus(["check", "-r", status == 3 ? "leaks" : "all", disk.path])
+                }
                 AVMLog.write("Guest House: Disk check — repaired \(name) of '\(saved.name)': exit \(fixed)")
-                Announcer.shared.announce(fixed == 0 ? "\(saved.name)'s \(name) is repaired. Start it to see that it's well." : "The repair didn't finish. \(words.suffix(200)) Next: restore a backup or restore point.", tone: fixed == 0 ? .success : .failure)
+                if fixed != 0 {
+                    AVMLog.write("Guest House: Disk check — the repair's own words: \(words.trimmingCharacters(in: .whitespacesAndNewlines))")
+                }
+                sayResult(fixed == 0
+                    ? "\(saved.name)'s \(name) is repaired. Start it to see that it's well."
+                    : "The repair of \(saved.name)'s \(name) didn't finish. Next: restore a backup or restore point. Details are in the diagnostic log.",
+                    fixed == 0 ? .success : .failure, after: &results)
             }
         }
     }
 
+    /// Automatic backups (2026-11-01, MachineBackups.swift).
     private var backupsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Automatic Backups")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Picker("Back up \(guest)", selection: $backupEvery) {
                 Text("Never").tag("")
                 Text("Every day").tag("daily")
                 Text("Every week").tag("weekly")
             }
-            .choicePopUp("Exports \(guest) to your backup folder on this schedule, while it's shut down. If it's running, the backup waits until it's shut down.")
+            .choicePopUp("Exports \(guest) to your backup folder on this schedule, while it's shut down. If it's running, the backup waits until it's shut down.", shows: "Back up \(guest)")
             Button(backupFolder.isEmpty ? "Choose Backup Folder…" : "Change Backup Folder…") {
                 let panel = NSOpenPanel()
                 panel.canChooseFiles = false
@@ -717,46 +821,47 @@ struct SettingsView: View {
                 if panel.runModal() == .OK, let url = panel.url {
                     backupFolder = url.path
                     UserDefaults.standard.set(url.path, forKey: BackupSchedule.folderKey)
-                    Announcer.shared.announce("Backups go to \(url.lastPathComponent).", tone: .info)
+                    say("Backups go to \(url.lastPathComponent).", .info)
                 }
             }
             Text(backupFolder.isEmpty ? "No folder chosen yet. Guest House keeps the newest \(BackupSchedule.keep) of each machine, and removes older ones after a new one is whole." : "Backups go to \(backupFolder). Guest House keeps the newest \(BackupSchedule.keep) of each machine, and removes older ones after a new one is whole.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
     }
 
     private var restorePointsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Restore Points")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             // While it runs too (2026-11-05), for Windows and Linux: saving
             // and deleting go through QEMU, and Restore turns it off first.
             if isRunning && runningSession == nil {
-                Text("Stop \(guest) to save or use a restore point.")
-                    .foregroundStyle(.secondary)
+                Text("Shut down \(guest) to save or use a restore point.")
+                    .readableParagraph()
             } else if storageWatch.isMissing(saved) {
                 Text(saved.storageMissingMessage)
-                    .foregroundStyle(.secondary)
+                    .readableParagraph()
             } else {
                 Text("A restore point saves this virtual machine as it is now, so you can put it back later, before a big update for example.\(runningSession != nil ? " While it runs, a restore point keeps open apps too." : "") Each one takes more disk space as \(guest) changes afterwards.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .explanation()
                 if !restorePointsLoaded {
                     Text("Reading restore points…")
                 } else if restorePoints.isEmpty {
                     Text("No restore points yet.")
                 }
                 ForEach(restorePoints) { point in
+                    // 2026-12-09, WCAG audit F12 (1.3.1): each restore point is
+                    // a group with its name, holding its text and buttons, as
+                    // a macOS machine's are. They were loose text and buttons.
+                    let title = "\(point.label), \(restorePointDate(point.date))\(point.withMemory ? ", with open apps" : "")"
                     HStack {
-                        Text("\(point.label), \(restorePointDate(point.date))\(point.withMemory ? ", with open apps" : "")")
+                        Text(title)
                         Spacer()
                         Button("Restore") { restoreTo(point) }
                             .accessibilityLabel("Restore \(point.label)")
                             .disabled(restorePointsBusy || point.incomplete)
-                            .accessibilityHint((point.withMemory ? "Puts the virtual machine back as it was then, open apps and all; its next Start carries on from there." : "Puts the virtual machine back as it was then.") + (runningSession != nil ? " It's turned off first and started again after." : "") + " Asks first.")
+                            .hintAndHelp((point.withMemory ? "Puts the virtual machine back as it was then, open apps and all; its next Start carries on from there." : "Puts the virtual machine back as it was then.") + (runningSession != nil ? " It's turned off first and started again after." : "") + " Asks first.")
                             .disabled(restorePointsBusy)
                         Button("Rename…") { renameRestorePoint(point) }
                             .accessibilityLabel("Rename \(point.label)")
@@ -764,10 +869,13 @@ struct SettingsView: View {
                             .disabled(restorePointsBusy)
                         Button("Delete") { deleteRestorePoint(point) }
                             .accessibilityLabel("Delete restore point \(point.label)")
-                            .accessibilityHint("Frees the disk space it uses. Asks first.")
+                            .hintAndHelp("Frees the disk space it uses. Asks first.")
                             .disabled(restorePointsBusy)
                     }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityLabel("Restore point: \(title)")
                 }
+                // W6 (3.2.4): one name, here and in the Virtual Machines list.
                 Button(restorePointsBusy ? "Working…" : "Save a Restore Point…") { saveRestorePoint() }
                     .disabled(restorePointsBusy)
                     .accessibilityHint("Saves the virtual machine as it is now, under a name you choose")
@@ -801,17 +909,27 @@ struct SettingsView: View {
     }
 
     private func saveRestorePoint() {
-        if MachineArchiveController.shared.refusesWhileBusy(saved) { return }
+        if refusedWhileBusy() { return }
         if let session = runningSession {
             // Only where it can (2026-11-05 audit): an NVMe or 3D machine, or
             // one still installing, always failed after the name was asked.
             guard session.canSave else {
-                Announcer.shared.announce("\(saved.name) can't save a restore point while it runs. Next: shut it down, then choose Save a Restore Point.", tone: .failure)
+                say("\(saved.name) can't save a restore point while it runs. Next: shut it down, then choose Save a Restore Point.", .failure)
                 return
             }
             restorePointsBusy = true
+            // 2026-12-09, review of the tenth audit's fixes: this path's
+            // result is said by the session, not through say, so the status
+            // line kept what it showed before, an old "Error: …" say, after
+            // a restore point was saved. It is cleared, and a new point in
+            // the list is shown (not said again).
+            shownStatus = nil
+            let before = Set(restorePoints.map(\.id))
             askRestorePointName(session) {
                 await loadRestorePoints()
+                if let new = restorePoints.first(where: { !before.contains($0.id) }) {
+                    shownStatus = StatusLine.Message("Restore point saved: \(new.label).", .success)
+                }
                 restorePointsBusy = false
             } cancelled: {
                 restorePointsBusy = false
@@ -822,7 +940,7 @@ struct SettingsView: View {
         // machines: a restore point of it would start as after a power cut.
         // Or one waiting to resume a restore point (fifth audit).
         if QEMUSavedState.looksSavedOrWaiting(saved) {
-            Announcer.shared.announce("\(saved.name) is saved with its apps open, so its disk is mid-session. Start it and shut it down first.", tone: .failure)
+            say("\(saved.name) is saved with its apps open, so its disk is mid-session. Start it and shut it down first.", .failure)
             return
         }
         let alert = NSAlert()
@@ -837,21 +955,27 @@ struct SettingsView: View {
         alert.window.initialFirstResponder = field
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         if startedMeanwhile {
-            Announcer.shared.announce("\(saved.name) started while you were asked, so no restore point was saved. Use Save Restore Point in its row while it runs, or shut it down first.", tone: .failure)
+            say("\(saved.name) started while you were asked, so no restore point was saved. Use Save a Restore Point in its row while it runs, or shut it down first.", .failure)
             return
         }
+        // 2026-12-09, tenth audit #1.5: or a copy begun under the question.
+        if refusedWhileBusy() { return }
         let label = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = label.isEmpty ? "Restore point from \(restorePointDate(Date()))" : label
         guard let dir = try? vmStore.vmDirectoryURL(for: saved) else { return }
         restorePointsBusy = true
-        Announcer.shared.announce("Saving the restore point.", tone: .info)
+        say("Saving the restore point.", .info)
+        // Marked until it's written (tenth audit #1.5, DiskBusy.swift).
+        let busyID = saved.id
+        DiskBusy.mark(busyID)
         Task { @MainActor in
+            defer { DiskBusy.unmark(busyID) }
             do {
                 _ = try await RestorePoints.create(vmDirectory: dir, label: name, secureBoot: saved.usesSecureBoot, diskBus: saved.diskBus ?? "nvme")
                 await loadRestorePoints()
-                Announcer.shared.announce("Restore point saved: \(name).", tone: .success)
+                say("Restore point saved: \(name).", .success)
             } catch {
-                Announcer.shared.announce("The restore point was not saved. Reason: \(error.localizedDescription)", tone: .failure)
+                say("The restore point was not saved. Reason: \(reason(error, next: "free some space, then try again."))", .failure)
             }
             restorePointsBusy = false
         }
@@ -866,12 +990,10 @@ struct SettingsView: View {
     private var displaySection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Monitor")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text("Choose the monitor the \(guest) window always opens on, filling it, every time it starts. If that monitor isn't connected, the window opens on another one and moves back as soon as you connect it. While Guest House is in the background, a window on a monitor without the menu bar stays there for someone to watch.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
             Picker("Monitor", selection: $displayID) {
                 Text("Wherever it was last").tag(String?.none)
                 ForEach(connectedDisplays) { display in
@@ -887,7 +1009,15 @@ struct SettingsView: View {
                     displayName = display.name
                 }
             }
-            Button("Look Again") { connectedDisplays = MachineDisplays.connected }
+            // 2026-12-09, tenth audit #4.7: its answer is said. It only
+            // changed what the pop-up above holds.
+            Button("Look Again") {
+                connectedDisplays = MachineDisplays.connected
+                let count = connectedDisplays.count
+                say(count == 0
+                    ? "No monitor is connected."
+                    : "\(count) \(count == 1 ? "monitor" : "monitors") connected: \(MachineArchive.spokenList(connectedDisplays.map(\.name))).", .info)
+            }
                 .accessibilityLabel("Look again for monitors")
                 .accessibilityHint("Lists the monitors connected now")
         }
@@ -913,13 +1043,12 @@ struct SettingsView: View {
     private var commandTabSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Command-Tab")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("This machine in Command-Tab", isOn: Binding(get: { inCommandTab }, set: { inCommandTab = $0; inCommandTabChosen = true }))
                 .accessibilityHint("While it runs, it's in your Mac's Command-Tab list under its own name. Switching to it puts your keyboard in it.")
             Text("While it runs, the machine is an app in Command-Tab, and in the Dock, named for it. Switch to it and your keyboard goes straight in. Changes take effect at once.")
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -929,13 +1058,12 @@ struct SettingsView: View {
     private var trackpadSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Trackpad and Mouse")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Trackpad and mouse work in \(guest)", isOn: $trackpadAndMouseOn)
                 .accessibilityHint("Turn off so a stray touch can't move or click in \(guest). They still work on your Mac.")
             Text("Off: while your keyboard is in \(guest), the trackpad and mouse do nothing, so a stray touch can't move the pointer or click there. They work on your Mac as always. Changes take effect at once.")
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -945,13 +1073,15 @@ struct SettingsView: View {
     private var windowsAppsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Windows Apps on the Mac")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Windows apps in Command-Tab", isOn: Binding(get: { windowsAppsInCommandTab }, set: { windowsAppsInCommandTab = $0; windowsAppsInCommandTabChosen = true }))
-                .accessibilityHint("Each app open in \(guest) is in your Mac's Command-Tab list. Switch to one, then press Command-Shift-E to type in it.")
-            Text("Each app open in \(guest) is an app in Command-Tab, and in the Dock, while it's open. Switch to one and press Command-Shift-E: it comes forward and your keyboard goes into \(guest). Guest House puts a small helper in \(guest) for this.")
-                .font(.caption)
-                .fixedSize(horizontal: false, vertical: true)
+                // 2026-12-09, tenth audit #4.4: both said to press Command-Shift-E
+                // after switching. Since 0.4.63 switching goes straight in, and
+                // the key pressed as told went to Windows as Windows-Shift-E.
+                .accessibilityHint("Each app open in \(guest) is in your Mac's Command-Tab list. Switch to one and your keyboard goes straight into it.")
+            Text("Each app open in \(guest) is an app in Command-Tab, and in the Dock, while it's open. Switch to one and your keyboard goes straight into it. Guest House puts a small helper in \(guest) for this.")
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -962,12 +1092,10 @@ struct SettingsView: View {
     private var windowsKeyboardSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Keyboard for Windows")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text("Choose a second keyboard, USB or Bluetooth, to type only into \(guest) while it runs, whichever app is in front. Your Mac's keyboard stays with the Mac and VoiceOver, so there's nothing to switch, and \(guest) and its apps stay out of Command-Tab unless you turn them on in General. Takes effect the next time \(guest) starts.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
             Picker("Keyboard for Windows", selection: $windowsKeyboardID) {
                 Text("None: every keyboard types on the Mac").tag(String?.none)
                 ForEach(connectedKeyboards, id: \.id) { keyboard in
@@ -977,7 +1105,7 @@ struct SettingsView: View {
                     Text("\(windowsKeyboardName ?? "Keyboard") (not connected now)").tag(Optional(id))
                 }
             }
-            .accessibilityHint("Opens the list of keyboards connected to your Mac. The one you choose types only into Windows.")
+            .hintAndHelp("Opens the list of keyboards connected to your Mac. The one you choose types only into Windows.")
             .onChange(of: windowsKeyboardID) { id in
                 if let id, let keyboard = connectedKeyboards.first(where: { $0.id == id }) {
                     windowsKeyboardName = keyboard.name
@@ -990,16 +1118,32 @@ struct SettingsView: View {
                 if saved?.windowsAppsInCommandTab == nil, !windowsAppsInCommandTabChosen { windowsAppsInCommandTab = byDefault }
             }
             if windowsKeyboardID != nil {
+                // F4: when to leave it off is shown too (its hint says the same).
+                let appleISONote = "Swaps the § key and the ` key back, as macOS does for these keyboards. Leave off for other keyboards."
                 Toggle("It's an Apple keyboard with a § key (ISO)", isOn: $windowsKeyboardAppleISO)
-                    .accessibilityHint("Swaps the § key and the ` key back, as macOS does for these keyboards. Leave off for other keyboards.")
+                    .accessibilityHint(appleISONote)
+                FieldRule(appleISONote)
             }
             HStack {
-                Button("Look Again") { Task { await loadKeyboards(registering: true) } }
-                    .accessibilityHint("Lists the keyboards connected now. Wake a Bluetooth keyboard by pressing a key first.")
+                // 2026-12-09, tenth audit #4.7: its answer is said. It only
+                // changed the pop-up and the text beside it.
+                Button("Look Again") {
+                    Task {
+                        let answered = await loadKeyboards(registering: true)
+                        // Said only (not through say): the text beside the
+                        // button already shows this answer.
+                        if let keyboardsMessage {
+                            Announcer.shared.announce(keyboardsMessage, tone: answered ? .info : .failure)
+                        } else {
+                            let count = connectedKeyboards.count
+                            say("\(count) \(count == 1 ? "keyboard" : "keyboards") found: \(MachineArchive.spokenList(connectedKeyboards.map { $0.name })).", .info)
+                        }
+                    }
+                }
+                    .hintAndHelp("Lists the keyboards connected now. Wake a Bluetooth keyboard by pressing a key first.")
                 if let keyboardsMessage {
                     Text(keyboardsMessage)
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .explanation()
                 }
             }
         }
@@ -1007,7 +1151,9 @@ struct SettingsView: View {
         .task { await loadKeyboards(registering: false) }
     }
 
-    private func loadKeyboards(registering: Bool) async {
+    /// True when the helper answered with a list, empty or not.
+    @discardableResult
+    private func loadKeyboards(registering: Bool) async -> Bool {
         switch await USBHelperClient.shared.listKeyboards(registering: registering) {
         case .success(let list):
             connectedKeyboards = list.compactMap { entry in
@@ -1018,12 +1164,15 @@ struct SettingsView: View {
             keyboardsMessage = connectedKeyboards.isEmpty
                 ? "No second keyboard is connected. Connect one, or wake it by pressing a key, then choose Look Again."
                 : nil
+            return true
         case .failure(.notEnabled) where !registering:
             connectedKeyboards = []
             keyboardsMessage = "Keyboards are listed by Guest House's helper, which isn't set up yet. Choose Look Again to set it up; macOS may ask you to allow it in Login Items."
+            return false
         case .failure:
             connectedKeyboards = []
-            keyboardsMessage = "Guest House's helper didn't answer, so keyboards can't be listed. Allow it in System Settings, General, Login Items, then choose Look Again."
+            keyboardsMessage = "Guest House's helper didn't answer, so keyboards can't be listed. Allow it in System Settings, under General, then Login Items and Extensions, then choose Look Again."
+            return false
         }
     }
 
@@ -1034,92 +1183,102 @@ struct SettingsView: View {
     private var reinstallSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Reinstall Windows")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text(isRunning
-                 ? "Stop \(guest) to reinstall it."
+                 ? "Shut down \(guest) to reinstall it."
                  : "Erases Windows on this machine and installs it again at the next Start, from the same installer and with the same setup answers. A Fresh install restore point is quicker, if you have one.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
             Button(reinstalling ? "Preparing…" : "Reinstall Windows…") { reinstallWindows() }
                 .disabled(isRunning || reinstalling || storageWatch.isMissing(saved))
                 // The reason when dimmed (2026-10-29, sixth audit).
-                .accessibilityHint(storageWatch.isMissing(saved) && !isRunning
+                .hintAndHelp(storageWatch.isMissing(saved) && !isRunning
                     ? saved.storageMissingMessage
                     : "Asks first. Everything in Windows on this machine is erased.")
+            // F4: why it's dimmed is shown too (its hint says the same).
+            if storageWatch.isMissing(saved) && !isRunning { FieldRule(saved.storageMissingMessage) }
         }
         .padding(.horizontal)
     }
 
     private func reinstallWindows() {
-        if MachineArchiveController.shared.refusesWhileBusy(saved) { return }
+        if refusedWhileBusy() { return }
         let alert = NSAlert()
         alert.messageText = "Erase Windows on \(saved.name) and install it again?"
         alert.informativeText = "Everything in Windows on this machine is erased: files, apps, settings and restore points. When you next start it, Windows installs as it did the first time, from the same installer and with the same setup answers. This can't be undone."
         alert.alertStyle = .critical
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Erase and Reinstall")
-        var passwordField: NSSecureTextField? = nil
-        var confirmField: NSSecureTextField? = nil
+        var passwordFields: PasswordPairFields? = nil
         if WindowsReinstall.needsPassword(saved) {
             // Asked twice, as the wizard asks (2026-10-28, fourth audit): a
             // typo went into the one automatic sign-in, and the next sign-in
             // locked the user out of the only administrator account.
+            // 2026-12-09, WCAG audit F20 (3.3.1, 3.3.6): with Show the
+            // password, and the two compared before the alert closes: it
+            // stays open, with the problem shown and said, until they are
+            // the same. They were compared after it had closed, the answer
+            // was only spoken, and the user had to start again.
             let account = WindowsReinstall.localUserName(saved) ?? ""
-            let field = NSSecureTextField(frame: NSRect(x: 0, y: 30, width: 260, height: 24))
-            field.placeholderString = "Password"
-            field.setAccessibilityLabel("Password for the Windows account \(account)")
-            let again = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
-            again.placeholderString = "Password again"
-            again.setAccessibilityLabel("The password again, to check it")
-            let fields = NSView(frame: NSRect(x: 0, y: 0, width: 260, height: 54))
-            fields.addSubview(field)
-            fields.addSubview(again)
-            field.nextKeyView = again
-            alert.accessoryView = fields
-            alert.informativeText += " Type the Windows account's password below, twice; leave both empty for no password."
-            passwordField = field
-            confirmField = again
-            alert.window.initialFirstResponder = field
+            let fields = PasswordPairFields(label: "Password for the Windows account \(account)")
+            alert.accessoryView = fields.view
+            // W13 (1.3.3): not "below".
+            alert.informativeText += " Type the Windows account's password twice; leave both fields empty for no password."
+            fields.guardButton(alert.buttons[1], returning: .alertSecondButtonReturn)
+            passwordFields = fields
+            // 2026-12-09, review of the tenth audit's fixes: Tab goes round
+            // the fields, Show the password and the alert's buttons
+            // (PasswordPairFields.joinKeyLoop). Laid out first, so the
+            // buttons are in the window and the alert's own layout, which
+            // otherwise comes as it opens, can't undo the chain.
+            alert.layout()
+            fields.joinKeyLoop(with: alert.buttons)
+            alert.window.initialFirstResponder = fields.firstField
         }
-        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        let answer = alert.runModal()
+        // Closed by PasswordPairFields, not by the alert's own button.
+        alert.window.orderOut(nil)
+        guard answer == .alertSecondButtonReturn else { return }
         if startedMeanwhile {
-            Announcer.shared.announce("\(saved.name) started while you were asked, so Windows wasn't reinstalled. Shut it down first.", tone: .failure)
+            say("\(saved.name) started while you were asked, so Windows wasn't reinstalled. Shut it down first.", .failure)
             return
         }
-        if let passwordField, let confirmField, passwordField.stringValue != confirmField.stringValue {
-            Announcer.shared.announce("The two passwords aren't the same, so Windows wasn't reinstalled. Choose Reinstall Windows again.", tone: .failure)
+        // 2026-12-09, review of the tenth audit's fixes: a copy, a repair
+        // or a restore point begun under the question, as the other
+        // actions here ask again.
+        if refusedWhileBusy() { return }
+        if let passwordFields, !passwordFields.matches {
+            say("The two passwords aren't the same, so Windows wasn't reinstalled. Choose Reinstall Windows again.", .failure)
             return
         }
         reinstalling = true
         let configuration = saved
-        let password = passwordField?.stringValue
+        let password = passwordFields?.password
         Task { @MainActor in
             do {
                 try await WindowsReinstall.prepare(configuration, password: password)
                 restorePoints = []
-                Announcer.shared.announce("\(configuration.name) is ready to reinstall. Choose Start, and Windows installs as it did the first time.", tone: .success)
+                say("\(configuration.name) is ready to reinstall. Choose Start, and Windows installs as it did the first time.", .success)
             } catch {
-                Announcer.shared.announce("\(configuration.name) was not reinstalled. Reason: \(error.localizedDescription)", tone: .failure)
+                say("\(configuration.name) was not reinstalled. Reason: \(reason(error, next: "try again; if it fails again, choose Help, then Report a Problem."))", .failure)
             }
             reinstalling = false
         }
     }
 
     private func restoreTo(_ point: RestorePoint) {
-        if MachineArchiveController.shared.refusesWhileBusy(saved) { return }
+        if refusedWhileBusy() { return }
         let session = runningSession
         // Not in the middle of a save (2026-11-05 audit): the force stop could
         // land between a saved state and its note, and the next Start loaded it.
         if let session, session.manager.isSaving {
-            Announcer.shared.announce("\(saved.name) is being saved, so it wasn't restored. Next: choose Restore again once it's done.", tone: .failure)
+            say("\(saved.name) is being saved, so it wasn't restored. Next: choose Restore again once it's done.", .failure)
             return
         }
         // Before anything is turned off (2026-11-05): RestorePoints.restore
         // refuses this too, but a running machine would be off by then.
         if point.secureBoot != saved.usesSecureBoot {
-            Announcer.shared.announce("\(saved.name) was not restored. Reason: \(RestorePointError.secureBootMismatch(madeWithSecureBoot: point.secureBoot).localizedDescription)", tone: .failure)
+            say("\(saved.name) was not restored. Reason: \(RestorePointError.secureBootMismatch(madeWithSecureBoot: point.secureBoot).localizedDescription)", .failure)
             return
         }
         let alert = NSAlert()
@@ -1152,13 +1311,13 @@ struct SettingsView: View {
         guard alert.runModal() == .alertSecondButtonReturn,
               let dir = try? vmStore.vmDirectoryURL(for: saved) else { return }
         // A copy begun under the question (review of the audit of 2026-11-10 #17).
-        if MachineArchiveController.shared.refusesWhileBusy(saved) { return }
+        if refusedWhileBusy() { return }
         if session == nil, startedMeanwhile {
-            Announcer.shared.announce("\(saved.name) started while you were asked, so it wasn't restored. Shut it down first.", tone: .failure)
+            say("\(saved.name) started while you were asked, so it wasn't restored. Shut it down first.", .failure)
             return
         }
         if let session, MachineSessions.shared.session(for: saved.id) !== session {
-            Announcer.shared.announce("\(saved.name) stopped or started again while you were asked, so it wasn't restored. Choose Restore again.", tone: .failure)
+            say("\(saved.name) shut down or started again while you were asked, so it wasn't restored. Choose Restore again.", .failure)
             return
         }
         let keep = canKeepNow && keepNow.state == .on
@@ -1174,22 +1333,22 @@ struct SettingsView: View {
             var undo = ""
             var keptLabel: String?
             if let session, session.manager.isSaving {
-                Announcer.shared.announce("\(saved.name) is being saved; Guest House waits for that to finish first.", tone: .info)
+                say("\(saved.name) is being saved; Guest House waits for that to finish first.", .info)
                 for _ in 0..<240 where session.manager.isSaving { try? await Task.sleep(for: .milliseconds(500)) }
                 if session.manager.isSaving || MachineSessions.shared.session(for: saved.id) !== session {
-                    Announcer.shared.announce("\(saved.name) is still being saved, or stopped meanwhile, so it wasn't restored. Choose Restore again.", tone: .failure)
+                    say("\(saved.name) is still being saved, or shut down meanwhile, so it wasn't restored. Choose Restore again.", .failure)
                     return
                 }
             }
             do {
                 if keep {
-                    Announcer.shared.announce("Saving \(saved.name) as it is now first.", tone: .info)
+                    say("Saving \(saved.name) as it is now first.", .info)
                     let kept = try await RestorePoints.keepBeforeRestore(to: point, configuration: saved, vmDirectory: dir, running: session?.manager)
                     undo = " To undo it, restore \(kept.label)."
                     keptLabel = kept.label
                 }
                 if let session {
-                    Announcer.shared.announce("Turning off \(saved.name) to put it back.", tone: .info)
+                    say("Turning off \(saved.name) to put it back.", .info)
                     session.forceStop()
                     turnedOff = true
                     for _ in 0..<120 where MachineSessions.shared.session(for: saved.id) != nil {
@@ -1201,7 +1360,7 @@ struct SettingsView: View {
                     }
                     guard MachineSessions.shared.session(for: saved.id) == nil,
                           await RestorePoints.waitUntilDiskIsFree(vmDirectory: dir) else {
-                        throw RestorePointError.tool("\(saved.name) didn't let go of its disk. Next: when it shows as stopped, choose Restore again.")
+                        throw RestorePointError.tool("\(saved.name) didn't let go of its disk. Next: when it shows as shut down, choose Restore again.")
                     }
                 }
                 // The saved session goes only once the restore can't refuse
@@ -1237,7 +1396,7 @@ struct SettingsView: View {
                     vmStore.save(updated)
                     busNote = bus == "nvme"
                         ? " It's back on its original disk connection too; Save with Open Apps is off until you turn it on again."
-                        : " It's on the virtio disk again, as it was then."
+                        : " Its disk is on the faster kind of connection again, as it was then."
                 }
                 // The disk's size comes back with it, if it has grown since.
                 var sizeNote = ""
@@ -1252,22 +1411,23 @@ struct SettingsView: View {
                 await loadRestorePoints()
                 // Not under a copy of it (2026-11-10, audit of that day #17).
                 if session != nil, let busy = MachineArchiveController.shared.busyMessage(for: saved) {
-                    Announcer.shared.announce("\(saved.name) is back to \(point.label).\(sizeNote)\(busNote)\(undo) \(busy)", tone: .success)
+                    say("\(saved.name) is back to \(point.label).\(sizeNote)\(busNote)\(undo) \(busy)", .success)
                 } else if session != nil {
-                    Announcer.shared.announce("\(saved.name) is back to \(point.label).\(sizeNote)\(busNote)\(undo) Starting it again.", tone: .success)
+                    say("\(saved.name) is back to \(point.label).\(sizeNote)\(busNote)\(undo) Starting it again.", .success)
                     RestorePoints.restoringIDs.remove(saved.id)
                     // Not taking the keyboard (2026-11-05 audit): the user is in
                     // Settings, and the machine takes it when they enter it.
                     MachineSessions.shared.start(saved, vmStore: vmStore, focusLock: FocusLockManager.shared, windowless: saved.startsWithoutWindow, takesKeyboard: false)
                 } else {
-                    Announcer.shared.announce("\(saved.name) is back to \(point.label).\(sizeNote)\(busNote)\(undo) Start it when you're ready.", tone: .success)
+                    say("\(saved.name) is back to \(point.label).\(sizeNote)\(busNote)\(undo) Start it when you're ready.", .success)
                 }
             } catch {
                 // What state it's in (2026-11-05 audit): a running machine was
                 // already off, and the point kept first is still there.
                 let off = turnedOff ? " \(saved.name) is turned off and wasn't started again." : ""
                 let kept = keptLabel.map { " \($0) was saved first and is still there." } ?? ""
-                Announcer.shared.announce("\(saved.name) was not restored. Reason: \(error.localizedDescription)\(off)\(kept)", tone: .failure)
+                let next = reason(error).contains("Next:") ? "" : " Next: try again; if it fails again, choose Help, then Report a Problem."
+                say("\(saved.name) was not restored. Reason: \(reason(error))\(off)\(kept)\(next)", .failure)
             }
             await loadRestorePoints()
             restorePointsBusy = false
@@ -1296,16 +1456,16 @@ struct SettingsView: View {
         guard !name.isEmpty, name != point.label else { return }
         do {
             try RestorePoints.rename(point, to: name, vmDirectory: dir)
-            Announcer.shared.announce("Renamed to \(name).", tone: .success)
+            say("Renamed to \(name).", .success)
         } catch {
-            Announcer.shared.announce("The restore point was not renamed. Reason: \(error.localizedDescription)", tone: .failure)
+            say("The restore point was not renamed. Reason: \(reason(error, next: "try again; if it fails again, choose Help, then Report a Problem."))", .failure)
         }
         Task { await loadRestorePoints() }
     }
 
     private func deleteRestorePoint(_ point: RestorePoint) {
         // Not while its files are being copied (sixth audit).
-        if MachineArchiveController.shared.refusesWhileBusy(saved) { return }
+        if refusedWhileBusy() { return }
         let sessionAtQuestion = MachineSessions.shared.session(for: saved.id)
         let alert = NSAlert()
         alert.messageText = "Delete the restore point \(point.label)?"
@@ -1327,11 +1487,18 @@ struct SettingsView: View {
         // either way, asked again, rather than qemu-img's own words.
         let session = MachineSessions.shared.session(for: saved.id)
         if session !== sessionAtQuestion {
-            Announcer.shared.announce("\(saved.name) \(session == nil ? "stopped" : "started") while you were asked, so the restore point wasn't deleted. Choose Delete again.", tone: .failure)
+            say("\(saved.name) \(session == nil ? "shut down" : "started") while you were asked, so the restore point wasn't deleted. Choose Delete again.", .failure)
             return
         }
+        // 2026-12-09, tenth audit #1.5: or a copy begun under the question;
+        // and a stopped machine's disk is marked until qemu-img is done
+        // with it (DiskBusy.swift). A running one's is QEMU's.
+        if refusedWhileBusy() { return }
         restorePointsBusy = true
+        let busyID: UUID? = session == nil ? saved.id : nil
+        if let busyID { DiskBusy.mark(busyID) }
         Task { @MainActor in
+            defer { if let busyID { DiskBusy.unmark(busyID) } }
             do {
                 if let session {
                     try await session.manager.deleteRunningRestorePoint(point, runtimeDir: dir)
@@ -1339,9 +1506,9 @@ struct SettingsView: View {
                     try await RestorePoints.delete(point, vmDirectory: dir)
                 }
                 await loadRestorePoints()
-                Announcer.shared.announce("Restore point \(point.label) deleted.", tone: .success)
+                say("Restore point \(point.label) deleted.", .success)
             } catch {
-                Announcer.shared.announce("The restore point was not deleted. Reason: \(error.localizedDescription)", tone: .failure)
+                say("The restore point was not deleted. Reason: \(reason(error, next: "try again; if it fails again, choose Help, then Report a Problem."))", .failure)
             }
             restorePointsBusy = false
         }
@@ -1364,52 +1531,67 @@ struct SettingsView: View {
     private var remoteDesktopSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Remote Desktop")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             if windowsIsHome {
-                Text("This Windows is the Home edition, which has no Remote Desktop host built in. Remote Desktop needs Windows 11 Pro.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                Text("This Windows is the Home edition, which can't be opened by Remote Desktop. Remote Desktop needs Windows 11 Pro.")
+                    .explanation()
             } else {
                 Toggle("Let the Windows App connect to \(guest)", isOn: $remoteDesktopOn)
-                    .accessibilityHint("Microsoft's Windows App, from the App Store, can then open \(guest) by Remote Desktop with the account below")
+                    // W13 (1.3.3): it said "with the account below".
+                    .hintAndHelp("Microsoft's Windows App, from the App Store, can then open \(guest) by Remote Desktop with the user name and password you give here")
                 if remoteDesktopOn {
+                    // 2026-12-09, WCAG audit F4 (3.3.2): the rules Save checks
+                    // are shown under each field, and in its hint. They were
+                    // learned only from the refusal.
+                    // 2026-12-09, review of the tenth audit's fixes: no text
+                    // content type on these three fields, on purpose. F14
+                    // (1.3.5) gave them .username and .password, which
+                    // invites macOS's Password AutoFill to offer the user's
+                    // real passwords for, and to save, an account that lives
+                    // only in the machine, and its pop-up takes VoiceOver's
+                    // focus from the field. 1.3.5 is about the user's own
+                    // details; these are answered by each field's name.
                     TextField("User name", text: $remoteDesktopUser)
                         .textFieldStyle(.roundedBorder)
                         .accessibilityLabel("User name for Remote Desktop")
-                        .accessibilityHint("The account the Windows App signs in with. Guest House makes it in \(guest), or sets this password on it if it's there already.")
+                        .accessibilityHint("The account the Windows App signs in with. Guest House makes it in \(guest), or sets this password on it if it's there already. \(remoteDesktopUserRule)")
+                    FieldRule(remoteDesktopUserRule)
                     if remoteDesktopShowPassword {
                         TextField("Password", text: $remoteDesktopPassword)
                             .textFieldStyle(.roundedBorder)
                             .accessibilityLabel("Password for Remote Desktop, shown")
+                            .accessibilityHint("Remote Desktop needs a password.")
                     } else {
                         SecureField("Password", text: $remoteDesktopPassword)
                             .textFieldStyle(.roundedBorder)
                             .accessibilityLabel("Password for Remote Desktop")
+                            .accessibilityHint("Remote Desktop needs a password.")
                     }
+                    FieldRule("Remote Desktop needs a password.")
                     Toggle("Show the password", isOn: $remoteDesktopShowPassword)
-                    Text("Reachable from")
-                        .font(.caption)
-                        .accessibilityHidden(true)
                     Picker("Reachable from", selection: $remoteDesktopReach) {
                         Text("This Mac only").tag("mac")
                         Text("My whole network: iPad, phone, other Macs").tag("network")
                     }
-                    .choicePopUp("Chooses whether only this Mac, or every device on your network, can open \(guest) by Remote Desktop")
+                    .choicePopUp("Chooses whether only this Mac, or every device on your network, can open \(guest) by Remote Desktop", shows: "Reachable from")
                     Text(remoteDesktopAddressWords)
-                        .font(.caption)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .explanation()
                 }
                 Text(configuration.guestOS == .windows
                      ? "Guest House keeps the password in your Mac's keychain and makes the account in \(guest). If you give the name of an account \(guest) already has, its password becomes this one, once; a password you change later inside \(guest) is left alone unless you type a new one here."
-                     : "Guest House keeps the password in your Mac's keychain and makes the account in \(guest), with xrdp. The session has sound where the distribution has xrdp's sound module (Debian 13, Ubuntu 24.04 and newer). Use a different account from the one signed in at \(guest)'s own screen.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                     : "Guest House keeps the password in your Mac's keychain, makes the account in \(guest), and sets up Remote Desktop there. The session has sound in Debian 13, and in Ubuntu 24.04 and newer. Use a different account from the one signed in at \(guest)'s own screen.")
+                    .explanation()
             }
         }
         .padding(.horizontal)
+    }
+
+    /// What saveSettings accepts as the user name, in words.
+    private var remoteDesktopUserRule: String {
+        configuration.guestOS == .windows
+            ? "Up to 20 characters, without quotes, slashes, colons or brackets."
+            : "Up to 20 characters: lowercase letters, digits, dashes and underscores, starting with a letter."
     }
 
     private var remoteDesktopAddressWords: String {
@@ -1418,7 +1600,7 @@ struct SettingsView: View {
         preview.remoteDesktopReach = remoteDesktopReach
         let port = RemoteDesktop.port(for: preview, among: vmStore.configurations)
         let addresses = RemoteDesktop.addresses(for: preview, port: port)
-        return "In the Windows App, add a PC named \(addresses.name), or \(addresses.ip), and sign in as \(remoteDesktopUser.isEmpty ? "the user name above" : remoteDesktopUser). The name works while \(guest) is running."
+        return "In the Windows App, add a PC named \(addresses.name), or \(addresses.ip), and sign in as \(remoteDesktopUser.isEmpty ? "the user name you type here" : remoteDesktopUser). The name works while \(guest) is running."
     }
 
     /// After Save: the keychain, the forwarding and the account in a
@@ -1451,7 +1633,10 @@ struct SettingsView: View {
                 case .ready(let words):
                     if setPassword { RemoteDesktop.recordPasswordMark(mark, for: id) }
                     let addresses = RemoteDesktop.addresses(for: updated, port: port)
-                    Announcer.shared.announce("\(words) In the Windows App, add a PC named \(addresses.name), or \(addresses.ip).\(forwarded ? "" : " The Mac's port couldn't be forwarded yet; restart \(guest) if the Windows App can't reach it.")", tone: .success)
+                    // 2026-12-09, WCAG audit W9 (3.1.6): the name only. The
+                    // numbered address and port, read out at speed, were lost
+                    // on the ear; they are shown in Settings.
+                    Announcer.shared.announce("\(words) In the Windows App, add a PC named \(addresses.name). The numbered address is in \(updated.name)'s Settings, under Sharing.\(forwarded ? "" : " Your Mac couldn't pass connections on to \(guest) yet; restart \(guest) if the Windows App can't reach it.")", tone: .success)
                 case .unsupported(let words), .failed(let words):
                     Announcer.shared.announce(words, tone: .failure)
                 }
@@ -1469,21 +1654,21 @@ struct SettingsView: View {
     private var sharedFolderSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Shared Folder")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text(sharedFolderPath.map { "Sharing: \(($0 as NSString).abbreviatingWithTildeInPath)" } ?? "No folder is shared.")
-                .fixedSize(horizontal: false, vertical: true)
+                .readableParagraph()
             HStack(spacing: 12) {
                 Button(sharedFolderPath == nil ? "Choose Folder to Share…" : "Choose a Different Folder…") {
                     chooseSharedFolder()
                 }
-                .accessibilityHint("Picks a folder on the Mac that \(guest) can open")
+                .hintAndHelp("Picks a folder on the Mac that \(guest) can open")
                 if sharedFolderPath != nil {
                     Button("Stop Sharing") {
                         sharedFolderPath = nil
                         // Said (2026-10-29, seventh audit): the form changed
                         // without a word.
-                        Announcer.shared.announce("No folder is shared now. Takes effect when you save.", tone: .info)
+                        say("No folder is shared now. Takes effect when you save.", .info)
                     }
                 }
             }
@@ -1491,11 +1676,9 @@ struct SettingsView: View {
                 Toggle("\(guest) can only read it, not change it", isOn: $sharedFolderReadOnly)
             }
             Text(configuration.guestOS == .windows
-                 ? "\(guest) shows the folder in File Explorer as a network drive. A running \(guest) gets a change as soon as you save. Windows installed by this version of Guest House is ready for it; for an older Windows, install spice-webdavd from spice-space.org in Windows first."
+                 ? "\(guest) shows the folder in File Explorer as a network drive. A running \(guest) gets a change as soon as you save. Windows installed by this version of Guest House is ready for it; for an older Windows, first install the folder sharing service in Windows; it is called spice-webdavd, and comes from spice-space.org."
                  : "\(guest) shows the folder in Files as Mac shared folder, in the sidebar. A running \(guest) gets a change as soon as you save. \(guest) installed by this version of Guest House is ready for it.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -1510,7 +1693,7 @@ struct SettingsView: View {
         panel.message = "Choose a folder for \(guest) to open."
         if panel.runModal() == .OK, let url = panel.url {
             sharedFolderPath = url.path
-            Announcer.shared.announce("Sharing \(url.lastPathComponent). Takes effect when you save.", tone: .info)
+            say("Sharing \(url.lastPathComponent). Takes effect when you save.", .info)
         }
     }
 
@@ -1519,18 +1702,17 @@ struct SettingsView: View {
     private var secureBootSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Secure Boot")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Toggle("Secure Boot", isOn: $secureBoot)
                 .disabled(isRunning)
                 .accessibilityHint(isRunning
-                    ? "Stop \(guest) to change Secure Boot"
+                    ? "Shut down \(guest) to change Secure Boot"
                     : "Windows needs Secure Boot for Insider preview builds and some updates")
             Text(isRunning
-                 ? "Stop \(guest) to change Secure Boot."
-                 : "Windows needs Secure Boot for Insider preview builds. Turning it on resets the firmware settings, keeping a copy; Windows normally starts again on its own.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                 ? "Shut down \(guest) to change Secure Boot."
+                 : "Windows needs Secure Boot for Insider preview builds, which are Microsoft's test versions of Windows. Turning it on resets the machine's startup settings (its firmware settings), keeping a copy; Windows normally starts again on its own.")
+                .explanation()
         }
         .padding(.horizontal)
     }
@@ -1542,12 +1724,12 @@ struct SettingsView: View {
         let alert = NSAlert()
         if on {
             alert.messageText = "Turn on Secure Boot for \(saved.name)?"
-            alert.informativeText = "Guest House resets this virtual machine's firmware settings, keeping a copy, so Secure Boot can start with Microsoft's keys. Windows normally starts again on its own. If BitLocker or device encryption is on in Windows, it may ask for your recovery key, so have it ready. Turning Secure Boot off again puts the old settings back."
+            alert.informativeText = "Guest House resets this virtual machine's startup settings (its firmware settings), keeping a copy, so Secure Boot can start with Microsoft's keys. Windows normally starts again on its own. If Windows encrypts its drive (BitLocker or device encryption), it may ask for your recovery key, so have it ready. Turning Secure Boot off again puts the old settings back."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Turn On Secure Boot")
         } else {
             alert.messageText = "Turn off Secure Boot for \(saved.name)?"
-            alert.informativeText = "Guest House puts back the firmware settings from before Secure Boot, keeping a copy of the Secure Boot ones. Windows Update stops offering Insider preview builds. If BitLocker or device encryption is on, Windows may ask for your recovery key."
+            alert.informativeText = "Guest House puts back the startup settings (firmware settings) from before Secure Boot, keeping a copy of the Secure Boot ones. Windows Update stops offering Insider preview builds. If Windows encrypts its drive (BitLocker or device encryption), it may ask for your recovery key."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Turn Off Secure Boot")
         }
@@ -1560,11 +1742,11 @@ struct SettingsView: View {
     private var usbSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("USB Devices")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
 
             Text("When a USB device is plugged in while this virtual machine is running:")
-                .fixedSize(horizontal: false, vertical: true)
+                .readableParagraph()
             // Short group name with its label hidden: the same pattern as the
             // 2a device picker. With the long sentence as the Picker label,
             // VoiceOver repeated it on every radio button (heard 2026-09-26).
@@ -1576,40 +1758,37 @@ struct SettingsView: View {
             .choicePopUp("Opens the choices for a USB device plugged in while \(guest) runs.")
 
             Text("Keyboards, braille displays, and other input devices always ask, even with Always use in \(guest). You can still attach any device from the Virtual Machine menu.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
 
             // Braille follow-through (2026-10-26). Same short-label pattern
             // as the picker above.
             Text("When a braille display comes back within a minute of leaving \(guest):")
-                .fixedSize(horizontal: false, vertical: true)
+                .readableParagraph()
             Picker("Braille display comes back", selection: $brailleFollowsBack) {
                 Text("Send it back to \(guest)").tag(true)
                 Text("Ask first").tag(false)
             }
             .choicePopUp("Opens the choices for a braille display that comes back within a minute.")
             Text("Some displays, such as the Monarch, disconnect for a moment when they switch modes; Send it back keeps them in \(guest). Choose Ask first if you unplug your display to bring it back to the Mac.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                .explanation()
 
             Text("Remembered devices")
-                .font(.subheadline)
+                .font(TextSize.font(.subheadline))
                 .accessibilityAddTraits(.isHeader)
             if rememberedDevices.isEmpty {
                 Text("No remembered devices.")
-                    .foregroundStyle(.secondary)
             } else {
                 ForEach(rememberedDevices) { device in
                     HStack(spacing: 12) {
                         Text("\(device.name): \(decisionText(for: device))")
                         Button("Forget") {
                             rememberedDevices.removeAll { $0.id == device.id }
-                            Announcer.shared.announce("\(device.name) forgotten. Guest House asks about it again at its next plug-in, once you save.", tone: .info)
+                            say("\(device.name) forgotten. Guest House asks about it again at its next plug-in, once you save.", .info)
                         }
                         .accessibilityLabel("Forget \(device.name)")
-                        .accessibilityHint("Guest House will follow the setting above for this device again. Takes effect when you save.")
+                        // 2026-12-09, WCAG audit W13 (1.3.3): by the setting's
+                        // name; it said "the setting above".
+                        .hintAndHelp("Guest House will follow the When plugged in setting for this device again. Takes effect when you save.")
                     }
                 }
             }
@@ -1695,35 +1874,32 @@ struct SettingsView: View {
     /// configuration.
     private func saveSettings() {
         guard !vmName.trimmingCharacters(in: .whitespaces).isEmpty else {
-            validationErrors = ["Virtual machine name cannot be empty."]
             // Said, as every other refusal here is (2026-10-28, fourth audit).
-            Announcer.shared.announce("The virtual machine's name can't be empty. Type a name, then save again.", tone: .failure)
+            // And shown as it is said (2026-12-09, WCAG audit F7): every
+            // refusal and result of Save goes through say, to the status line.
+            say("The virtual machine's name can't be empty. Type a name, then save again.", .failure)
             return
         }
         // Names stay different (2026-10-28, fourth audit): two machines of
         // the same name read the same everywhere, Delete included.
         let trimmedName = vmName.trimmingCharacters(in: .whitespaces)
         if vmStore.configurations.contains(where: { $0.id != configuration.id && $0.name.caseInsensitiveCompare(trimmedName) == .orderedSame }) {
-            validationErrors = ["Another virtual machine is already called \(trimmedName)."]
-            Announcer.shared.announce("Another virtual machine is already called \(trimmedName). Choose a different name, then save again.", tone: .failure)
+            say("Another virtual machine is already called \(trimmedName). Choose a different name, then save again.", .failure)
             return
         }
         if remoteDesktopOn, !windowsIsHome {
             let user = remoteDesktopUser.trimmingCharacters(in: .whitespaces)
             if user.isEmpty || user.count > 20 || user.rangeOfCharacter(from: CharacterSet(charactersIn: "\"/\\[]:;|=,+*?<>@'\u{2018}\u{2019}\u{201A}\u{201B}\u{201C}\u{201D}")) != nil || user.hasSuffix(".") {
-                validationErrors = ["Remote Desktop needs a user name of up to 20 characters, without quotes, slashes, colons or brackets."]
-                Announcer.shared.announce(validationErrors[0], tone: .failure)
+                say("Remote Desktop needs a user name of up to 20 characters, without quotes, slashes, colons or brackets.", .failure)
                 return
             }
             // Linux's useradd takes less (2026-10-28, second review).
             if configuration.guestOS != .windows, user.range(of: "^[a-z_][a-z0-9_-]*$", options: .regularExpression) == nil {
-                validationErrors = ["On Linux, the Remote Desktop user name must be lowercase letters, digits, dashes and underscores, starting with a letter."]
-                Announcer.shared.announce(validationErrors[0], tone: .failure)
+                say("On Linux, the Remote Desktop user name must be lowercase letters, digits, dashes and underscores, starting with a letter.", .failure)
                 return
             }
             if remoteDesktopPassword.isEmpty, RemoteDesktop.password(for: saved.id) == nil {
-                validationErrors = ["Remote Desktop needs a password."]
-                Announcer.shared.announce(validationErrors[0], tone: .failure)
+                say("Remote Desktop needs a password.", .failure)
                 return
             }
         }
@@ -1734,16 +1910,14 @@ struct SettingsView: View {
         // can't start, and a saved machine can't be copied until it has.
         if isTemplate, !saved.isATemplate, QEMUSavedState.looksSavedOrWaiting(saved) {
             let message = "\(saved.name) is saved with its apps open, so it can't be a template yet. Nothing was saved. Next: start it, shut it down, then make it a template."
-            validationErrors = [message]
-            Announcer.shared.announce(message, tone: .failure)
+            say(message, .failure)
             return
         }
         // Nor while it runs (seventh audit): saved with open apps as a
         // template, nothing could start or copy it.
         if isTemplate, !saved.isATemplate, isRunning || startedMeanwhile {
             let message = "\(saved.name) is running, so it can't be a template yet. Nothing was saved. Next: shut it down, then make it a template."
-            validationErrors = [message]
-            Announcer.shared.announce(message, tone: .failure)
+            say(message, .failure)
             return
         }
         // Started while the sheet was open too (2026-11-09, third audit of the
@@ -1763,9 +1937,11 @@ struct SettingsView: View {
         }
         // Not while its files are being copied (sixth audit): Settings was
         // checked only as it opened, and an export could be changed mid-copy.
-        if MachineArchiveController.shared.refusesWhileBusy(saved) { return }
-        validationErrors = []
-        saveMessage = nil
+        // Copies only, here (2026-12-09, review of the tenth audit's fixes):
+        // whether this Save touches the disk isn't known yet, and a Save
+        // of a new name, say, needn't wait for a disk check to end.
+        if refusedWhileBusy(diskWorkToo: false) { return }
+        shownStatus = nil
         isSaving = true
 
         let growTo: Int? = (!running && diskSizeGB > currentDiskGB) ? diskSizeGB : nil
@@ -1797,7 +1973,7 @@ struct SettingsView: View {
                 return
             }
             if startedMeanwhile {
-                Announcer.shared.announce("\(saved.name) started while you were asked, so nothing was saved. Shut it down first.", tone: .failure)
+                say("\(saved.name) started while you were asked, so nothing was saved. Shut it down first.", .failure)
                 isSaving = false
                 return
             }
@@ -1807,8 +1983,7 @@ struct SettingsView: View {
         // The disk can't grow on a drive that isn't connected (2026-10-25).
         if growTo != nil || newSecondDrive != nil, configuration.storageIsMissing {
             let message = "\(configuration.storageMissingMessage) Nothing was saved."
-            validationErrors = [message]
-            Announcer.shared.announce(message, tone: .failure)
+            say(message, .failure)
             isSaving = false
             return
         }
@@ -1824,18 +1999,33 @@ struct SettingsView: View {
             if started, !confirmSecureBootSwitch(on: secureBoot) {
                 secureBoot = saved.usesSecureBoot
                 isSaving = false
-                Announcer.shared.announce("Secure Boot left as it was. Nothing was saved.", tone: .info)
+                say("Secure Boot left as it was. Nothing was saved.", .info)
                 return
             }
             if started, startedMeanwhile {
                 secureBoot = saved.usesSecureBoot
                 isSaving = false
-                Announcer.shared.announce("\(saved.name) started while you were asked, so nothing was saved. Shut it down first.", tone: .failure)
+                say("\(saved.name) started while you were asked, so nothing was saved. Shut it down first.", .failure)
                 return
             }
         }
 
+        // 2026-12-09, tenth audit #1.5: a copy begun under one of the
+        // questions above; and the disk steps below are marked until this
+        // Save ends (DiskBusy.swift), so no backup, export, Start or Delete
+        // takes the disk while it's made larger.
+        // Guest House's own work on the disk too, when this Save changes the
+        // machine (2026-12-09, review of the tenth audit's fixes): the
+        // disk was made larger, or the second drive made, under a repair
+        // or a restore point still being saved from this same sheet.
+        if refusedWhileBusy(diskWorkToo: changesMachine || discardSaved != nil) {
+            isSaving = false
+            return
+        }
+        let diskBusyID: UUID? = discardSaved != nil || growTo != nil || newSecondDrive != nil ? saved.id : nil
+        if let diskBusyID { DiskBusy.mark(diskBusyID) }
         Task { @MainActor in
+            defer { if let diskBusyID { DiskBusy.unmark(diskBusyID) } }
             // Before the disk is touched, so the two never run at once.
             if let discardSaved {
                 await QEMUSavedState.discard(configuration: discardSaved)
@@ -1852,8 +2042,7 @@ struct SettingsView: View {
                     let message = discardSaved != nil
                         ? "The disk could not be made larger, and no other setting was saved. \(saved.name)'s saved session was already let go of, so its next Start is a normal start. \(error.localizedDescription)"
                         : "The disk could not be made larger. Nothing was saved. \(error.localizedDescription)"
-                    validationErrors = [message]
-                    Announcer.shared.announce(message, tone: .failure)
+                    say(message, .failure)
                     isSaving = false
                     return
                 }
@@ -1877,8 +2066,7 @@ struct SettingsView: View {
                     }
                 } catch {
                     let message = "The second drive could not be made. Nothing else was saved. \(error.localizedDescription)"
-                    validationErrors = [message]
-                    Announcer.shared.announce(message, tone: .failure)
+                    say(message, .failure)
                     isSaving = false
                     return
                 }
@@ -1961,15 +2149,20 @@ struct SettingsView: View {
             }
             let displayBefore = saved.displayID
             // Windows 3D (2026-11-01): the driver is still unstable, so a way
-            // back comes first. It runs before this machine can start, as
-            // Save is still in progress.
+            // back comes first. The machine can't start under it: its disk is
+            // marked busy meanwhile (2026-12-09, tenth audit #1.5; until then
+            // nothing held a Start off, whatever this comment said).
             if updated.usesWindows3D && !saved.usesWindows3D, VMManager.supportsWindows3D {
                 let dir = URL(fileURLWithPath: updated.resolvedDiskImagePath).deletingLastPathComponent() // 2026-11-09, fifth audit #12
                 do {
-                    _ = try await RestorePoints.create(vmDirectory: dir, label: "Before 3D graphics", secureBoot: updated.usesSecureBoot, diskBus: updated.diskBus)
+                    let secureBootNow = updated.usesSecureBoot
+                    let diskBusNow = updated.diskBus
+                    _ = try await DiskBusy.during(updated.id) {
+                        try await RestorePoints.create(vmDirectory: dir, label: "Before 3D graphics", secureBoot: secureBootNow, diskBus: diskBusNow)
+                    }
                     Announcer.shared.announce("3D graphics in Windows is experimental, and \(updated.name) may freeze or stop with it on. Restore point saved: Before 3D graphics. The 3D graphics driver goes in the next time \(updated.name) starts.", tone: .info)
                 } catch {
-                    Announcer.shared.announce("The restore point before 3D graphics couldn't be taken, so 3D graphics stays off. Reason: \(error.localizedDescription)", tone: .failure)
+                    Announcer.shared.announce("The restore point before 3D graphics couldn't be saved, so 3D graphics stays off. Reason: \(reason(error, next: "free some space, then turn 3D graphics on again."))", tone: .failure)
                     updated.gpu3D = nil
                     gpu3D = false
                 }
@@ -2030,9 +2223,7 @@ struct SettingsView: View {
                 : ""
             if let secureBootFailure {
                 let full = "\(message)\(driveNote) But Secure Boot was not changed. Reason: \(secureBootFailure)"
-                saveMessage = full
-                validationErrors = [full]
-                Announcer.shared.announce(full, tone: .failure)
+                say(full, .failure)
                 secureBoot = saved.usesSecureBoot
                 isSaving = false
                 return
@@ -2040,8 +2231,7 @@ struct SettingsView: View {
             let said = (keptShape
                 ? "\(message) \(saved.name) started while Settings was open, so its processor cores, memory, microphone, camera, 3D graphics, Secure Boot and disk size stay as they were; shut it down to change them."
                 : message) + driveNote
-            saveMessage = said
-            Announcer.shared.announce(said, tone: .info)
+            say(said, .info)
             isSaving = false
             // CLOSE ON SUCCESS (2026-09-26): this view works from the
             // configuration it was opened with. After a save that copy is
@@ -2165,6 +2355,8 @@ final class CategoryButton: NSButton {
         didSet {
             guard isChosen != oldValue else { return }
             chosenCell.isChosen = isChosen
+            font = Self.titleFont(chosen: isChosen)
+            invalidateIntrinsicContentSize()
             needsDisplay = true
             NSAccessibility.post(element: chosenCell, notification: .valueChanged)
         }
@@ -2180,7 +2372,7 @@ final class CategoryButton: NSButton {
             .withSymbolConfiguration(.init(textStyle: .title2))
         imagePosition = .imageAbove
         isBordered = false
-        font = .preferredFont(forTextStyle: .caption1)
+        font = Self.titleFont(chosen: false)
         keyEquivalent = String(number)
         keyEquivalentModifierMask = .command
         setAccessibilityHelp("Shows the \(title) settings. Command-\(number).")
@@ -2189,17 +2381,38 @@ final class CategoryButton: NSButton {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    override var intrinsicContentSize: NSSize {
-        let size = super.intrinsicContentSize
-        return NSSize(width: max(84, size.width + 8), height: size.height + 12)
+    /// The title's font, at Guest House's text size; bold for the chosen one.
+    private static func titleFont(chosen: Bool) -> NSFont {
+        TextSize.nsFont(.caption1, bold: chosen)
     }
 
+    override var intrinsicContentSize: NSSize {
+        let size = super.intrinsicContentSize
+        // As wide as its bold title needs, chosen or not, so the bar doesn't
+        // shift when another category is chosen.
+        let bold = (title as NSString).size(withAttributes: [.font: Self.titleFont(chosen: true)]).width
+        let now = (title as NSString).size(withAttributes: [.font: Self.titleFont(chosen: isChosen)]).width
+        return NSSize(width: max(84, size.width + max(0, bold - now) + 8), height: size.height + 12)
+    }
+
+    /// 2026-12-09, WCAG audit F15 (1.4.11): the chosen category was marked
+    /// only by the accent colour at 18 percent, about 1.2:1 against the bar.
+    /// It now also has a bold title and a bar under it in the label colour,
+    /// black on light and white on dark, which keeps 3:1 with any accent
+    /// colour and with Increase Contrast. VoiceOver has "selected" from the
+    /// cell (CategoryButtonCell), as before.
     override func draw(_ dirtyRect: NSRect) {
         if isChosen {
             NSColor.controlAccentColor.withAlphaComponent(0.18).setFill()
             NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
         }
         super.draw(dirtyRect)
+        if isChosen {
+            let bar = NSRect(x: bounds.minX + 8, y: isFlipped ? bounds.maxY - 3 : bounds.minY,
+                             width: max(0, bounds.width - 16), height: 3)
+            NSColor.labelColor.setFill()
+            NSBezierPath(roundedRect: bar, xRadius: 1.5, yRadius: 1.5).fill()
+        }
     }
 
 }

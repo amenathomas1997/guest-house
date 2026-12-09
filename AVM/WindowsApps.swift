@@ -4,9 +4,11 @@
 // Windows apps in the Mac's Command-Tab list (2026-10-29, the user's
 // request): every app with a window open in a running Windows machine is
 // in Command-Tab as an app of its own, "Microsoft Word (Amena-PC)", added
-// when it opens and gone when it closes. Command-Tab to one, press
-// Command-Shift-E, and the app comes forward in Windows and the keyboard
-// locks into the machine, where NVDA, JAWS or Narrator read it as usual.
+// when it opens and gone when it closes. Command-Tab to one and the app
+// comes forward in Windows and the keyboard locks into the machine, where
+// NVDA, JAWS or Narrator read it as usual (straight in since 2026-12-01;
+// before, its Mac app's window asked for Command-Shift-E, which is still
+// the key when Guest House couldn't go in and the window says why).
 // Control-Command-Escape comes back to the Mac. (While locked, Guest House keeps
 // Command-Tab off, so switching is always from the Mac side.)
 //
@@ -37,10 +39,11 @@
 // ("enter-machine"). It goes when the machine stops.
 
 import AppKit
+import Combine
 import CryptoKit
 
 @MainActor
-final class WindowsApps {
+final class WindowsApps: ObservableObject {
     static let shared = WindowsApps()
 
     /// Bumped with every change to AVMWindowsApps.cs or the install script
@@ -55,8 +58,11 @@ final class WindowsApps {
     /// write, launch keys checked, one helper per request, survives a
     /// missing apps folder, 2026-11-09; 10: programs launched only from
     /// Program Files, Windows or the user's own profile, 2026-11-09; 11: a
-    /// list file that SYSTEM owns is still replaced, 2026-11-18).
-    static let helperVersion = "11"
+    /// list file that SYSTEM owns is still replaced, 2026-11-18; 12: the new
+    /// helper compiled beside the running one and swapped in with its task
+    /// off, a helper for each person signed in, a request's age by Windows'
+    /// own clock, 2026-12-09, tenth audit #3.1, #3.6 and #3.8).
+    static let helperVersion = "12"
     static let guestFolder = #"C:\ProgramData\AVM"#
 
     /// What a Mac app stands for: an app open in Windows, one kept in the
@@ -89,8 +95,29 @@ final class WindowsApps {
     /// A helper that wouldn't install, by machine, and when to try again
     /// (2026-11-09, fourth audit #13): it was tried on every 3 s tick, the
     /// full folder walk and a 120 s compile, for the whole run.
-    private var installFailed: [UUID: (run: Int, retry: Date)] = [:]
+    /// `script`: the install ran in Windows and failed there, which waits
+    /// ten minutes. 2026-12-09, tenth audit #3.2: an agent that went quiet
+    /// for one call got the same ten minutes, though nothing had been tried
+    /// in Windows (2026-12-08, a Windows 22 seconds into its boot); that is
+    /// tried again in 15 seconds, doubling to four minutes. Only a call that
+    /// got no answer: what the agent refused waits the ten minutes
+    /// (2026-12-09, review of the tenth audit's fixes; ensureHelper).
+    private var installFailed: [UUID: (run: Int, retry: Date, script: Bool)] = [:]
     private static let installRetry: TimeInterval = 600
+    private struct CutShort { var run: Int; var wait: TimeInterval; var since: Date }
+    private var installCutShort: [UUID: CutShort] = [:]
+    private static let cutShortRetry: TimeInterval = 15
+    private static let longestCutShortRetry: TimeInterval = 240
+    /// The install script's own time limit in Windows.
+    private static let installLimit: TimeInterval = 120
+    /// An install script that was started in Windows and may still be
+    /// running there, by machine, and until when (2026-12-09, review of the
+    /// tenth audit's fixes): Guest House lost touch with it, or stopped
+    /// waiting, without seeing it end. No other install starts in that
+    /// machine before then, a launch the person asked for included: a second
+    /// one, 15 seconds on, deleted the program the first had just compiled
+    /// in bin\new, or stopped the helper the first had just started.
+    private var installMayStillRun: [UUID: (run: Int, until: Date)] = [:]
     private var timer: Timer?
     private var lastList: [UUID: String] = [:]
     private var nextStuckRead: [UUID: Date] = [:]
@@ -119,6 +146,12 @@ final class WindowsApps {
     private var requestNumber = 0
     /// Launches under way, by machine and app key: one at a time each.
     private var launching: Set<String> = []
+    /// What a launch has come to while the Mac app that asked still waits
+    /// for its answer (2026-12-09, tenth audit #4.1 and #5.4).
+    private struct LaunchState { var entered = false; var word: String?; var failed = false; var done = false; var answered = false }
+    private var launchStates: [String: LaunchState] = [:]
+    /// The last thing said about a launch under way, for a second request.
+    private var launchWords: [String: String] = [:]
     /// The last app asked for and Windows' answer, "ok" or why not, for
     /// --test-command-tab (2026-12-01).
     private(set) var lastLaunch: (key: String, answer: String)?
@@ -128,6 +161,31 @@ final class WindowsApps {
     private var machineEntries: [String: Entry] = [:]
 
     private var bundlePrefix: String { (Bundle.main.bundleIdentifier ?? "com.fullcircleat.GuestHouse") + ".windowsapp." }
+
+    /// A test job's own support folder, nil in every normal run.
+    /// 2026-12-09, tenth audit #5.1: --test-command-tab starts this watch
+    /// with a list of machines of its own, and the first look then took the
+    /// user's own kept Windows apps for those of machines "no longer in
+    /// Guest House": into the Trash, out of the Dock, and the Dock
+    /// restarted. Under a test's folder the kept apps live inside that
+    /// folder, the Dock is never written, and only Mac apps made in that
+    /// folder are quit.
+    private static var testSupportFolder: URL? {
+        if let override = AVMPaths.supportDirectoryOverride { return override }
+        if let test = ProcessInfo.processInfo.environment["AVM_TEST_SUPPORT_DIR"], !test.isEmpty {
+            return URL(fileURLWithPath: test, isDirectory: true)
+        }
+        return nil
+    }
+
+    /// Whether this Guest House may quit that Mac app: in a test, only one
+    /// whose bundle is in the test's own folder (tenth audit #5.1; a test
+    /// run from a copy with the real identifier quit the real one's).
+    private static func mayQuit(_ app: NSRunningApplication) -> Bool {
+        guard let test = testSupportFolder?.resolvingSymlinksInPath().path else { return true }
+        guard let bundle = app.bundleURL?.resolvingSymlinksInPath().path else { return false }
+        return bundle.hasPrefix(test.hasSuffix("/") ? test : test + "/")
+    }
 
     /// Every running app's bundle identifier, from one walk of the list.
     private static func runningBundleIDs() -> Set<String> {
@@ -268,12 +326,14 @@ final class WindowsApps {
         // Kept apps looked at once for all the new ones, not once an app.
         var pinned: [(url: URL, info: NSDictionary)]?
         let runningIDs = Self.runningBundleIDs()
+        let before = (entries[machine] ?? [:]).mapValues { $0.bundleID + "\n" + $0.name }
         await reconcile(current: { self.entries[machine] ?? [:] }, set: { self.entries[machine, default: [:]][$0] = $1 },
                         want: open, place: " in \(machineName)", running: runningIDs) { key, name in
             if pinned == nil { pinned = self.pinnedBundles() }
             return await self.launchEntry(machine: machine, machineName: machineName, key: key, name: name,
                                           pinned: pinned ?? [], running: runningIDs)
         }
+        if (entries[machine] ?? [:]).mapValues({ $0.bundleID + "\n" + $0.name }) != before { publishAppsForMenu() }
         pruneBundles(machine: machine, running: Self.runningBundleIDs())
     }
 
@@ -467,18 +527,21 @@ final class WindowsApps {
     }
 
     private func quit(_ bundleID: String) {
-        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) { app.terminate() }
+        for app in NSRunningApplication.runningApplications(withBundleIdentifier: bundleID) where Self.mayQuit(app) { app.terminate() }
     }
 
     private func quitEntries(of machine: UUID) {
+        let had = entries[machine]?.isEmpty == false
         for entry in (entries[machine] ?? [:]).values { quit(entry.bundleID) }
         entries[machine] = nil
+        if had { publishAppsForMenu() }
     }
 
     /// From a Guest House that didn't quit cleanly.
     private func quitLeftovers(keepingPinned: Bool = false) {
         for app in NSWorkspace.shared.runningApplications where app.bundleIdentifier?.hasPrefix(bundlePrefix) == true {
             if keepingPinned, app.bundleIdentifier?.hasPrefix(bundlePrefix + Kind.pinned.rawValue) == true { continue }
+            guard Self.mayQuit(app) else { continue }
             app.terminate()
         }
     }
@@ -524,9 +587,23 @@ final class WindowsApps {
     /// audit: they were in the home folder's, where the user didn't find
     /// them); the home folder's when the Mac's can't be written, as on a
     /// standard account.
-    static let pinnedFolder = URL(fileURLWithPath: "/Applications/Guest House Windows Apps", isDirectory: true)
+    /// In a test job, inside the job's own support folder instead (tenth
+    /// audit #5.1, see testSupportFolder).
+    static var pinnedFolder: URL {
+        if let test = testSupportFolder {
+            return test.appendingPathComponent("kept-windows-apps", isDirectory: true)
+                .appendingPathComponent("Applications", isDirectory: true)
+                .appendingPathComponent("Guest House Windows Apps", isDirectory: true)
+        }
+        return URL(fileURLWithPath: "/Applications/Guest House Windows Apps", isDirectory: true)
+    }
     static var homePinnedFolder: URL {
-        FileManager.default.homeDirectoryForCurrentUser
+        if let test = testSupportFolder {
+            return test.appendingPathComponent("kept-windows-apps", isDirectory: true)
+                .appendingPathComponent("Home Applications", isDirectory: true)
+                .appendingPathComponent("Guest House Windows Apps", isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("Applications", isDirectory: true)
             .appendingPathComponent("Guest House Windows Apps", isDirectory: true)
     }
@@ -619,20 +696,27 @@ final class WindowsApps {
         if let left = try? fm.contentsOfDirectory(atPath: Self.homePinnedFolder.path), !left.contains(where: { !$0.hasPrefix(".") }) {
             try? fm.removeItem(at: Self.homePinnedFolder)
         }
+        publishAppsForMenu()
     }
 
     /// Keep in Dock and Applications.
     func pin(machine: UUID, appKey: String, name: String) async -> (ok: Bool, message: String) {
+        let result = await keep(machine: machine, appKey: appKey, name: name)
+        return (result.ok, result.message)
+    }
+
+    /// `said`: Guest House has spoken the message itself.
+    private func keep(machine: UUID, appKey: String, name: String) async -> (ok: Bool, message: String, said: Bool) {
         guard let config = VMStore.shared?.configurations.first(where: { $0.id == machine }) else {
-            return (false, "That machine isn't in Guest House any more.")
+            return (false, "That machine isn't in Guest House any more.", false)
         }
         let title = "\(name) (\(config.name))"
         if pinnedBundle(machine: machine, key: appKey) != nil {
-            return (true, "\(title) is in your Dock and Applications already.")
+            return (true, "\(title) is in your Dock and Applications already.", false)
         }
         let id = bundleID(machine: machine, key: appKey, kind: .pinned)
         guard let folder = Self.folderForPinning() else {
-            return (false, "Guest House couldn't keep \(title): it can't write to Applications.")
+            return (false, "Guest House couldn't keep \(title): it can't write to Applications. Next: check that your account may add apps to the Applications folder.", false)
         }
         do {
             let url = Self.freeURL(in: folder, title: title, machine: machine, key: appKey)
@@ -645,34 +729,111 @@ final class WindowsApps {
                 openHidden(url, title: title)
                 entries[machine]?[appKey] = Entry(bundleID: id, name: name)
             }
+            publishAppsForMenu()
             AVMLog.write("Windows apps: \(title) pinned (Dock and \(url.path))", category: "WindowsApps")
             let line = folder == Self.pinnedFolder
                 ? "\(title) is in your Dock, and in Applications, in the Guest House Windows Apps folder."
                 : "\(title) is in your Dock, and in the Applications folder in your home folder, in Guest House Windows Apps."
             Announcer.shared.announce(line, tone: .success)
-            return (true, line)
+            return (true, line, true)
         } catch {
-            return (false, "Guest House couldn't keep \(title): \(error.localizedDescription)")
+            return (false, "Guest House couldn't keep \(title): \(error.localizedDescription)", false)
         }
     }
 
     /// Remove from Dock and Applications. The bundle goes to the Trash.
     func unpin(machine: UUID, appKey: String) -> (ok: Bool, message: String) {
-        guard let pinned = pinnedBundle(machine: machine, key: appKey) else { return (true, "It isn't pinned.") }
+        let result = keepNoLonger(machine: machine, appKey: appKey)
+        return (result.ok, result.message)
+    }
+
+    private func keepNoLonger(machine: UUID, appKey: String) -> (ok: Bool, message: String, said: Bool) {
+        guard let pinned = pinnedBundle(machine: machine, key: appKey) else { return (true, "It isn't pinned.", false) }
         let title = pinned.url.deletingPathExtension().lastPathComponent
         Self.removeFromDock(pinned.url, bundleID: pinned.bundleID)
         quit(pinned.bundleID)
         do {
             try FileManager.default.trashItem(at: pinned.url, resultingItemURL: nil)
         } catch {
-            return (false, "Guest House couldn't remove \(title): \(error.localizedDescription)")
+            return (false, "Guest House couldn't remove \(title): \(error.localizedDescription)", false)
         }
         // While the app is open, a temporary one stands for it again.
         entries[machine]?[appKey] = nil
+        publishAppsForMenu()
         AVMLog.write("Windows apps: \(title) unpinned", category: "WindowsApps")
         let line = "\(title) is out of your Dock and Applications."
         Announcer.shared.announce(line, tone: .info)
-        return (true, line)
+        return (true, line, true)
+    }
+
+    // MARK: Keep in Dock, from Guest House's own menu (2026-12-09)
+
+    /// One line of Guest House's menu Windows Apps in the Dock: an app open
+    /// in a running Windows machine, or one kept earlier.
+    /// 2026-12-09, tenth audit #3.4: since 0.4.63 switching to a Windows
+    /// app's Mac app goes straight into Windows, so its window and its menu
+    /// bar, the only two places with Keep in Dock and Applications, could
+    /// no longer be reached from the keyboard. The command now has two
+    /// homes that need neither: the Mac app's Dock menu (AVMWindowsApp), and
+    /// this list for Guest House's own Virtual Machine menu
+    /// (WindowsAppsInDockMenu, in BackgroundMode.swift with the other menu).
+    nonisolated struct MenuApp: Identifiable, Equatable, Sendable {
+        let machine: UUID
+        let key: String
+        let name: String
+        /// "Microsoft Word (Amena-PC)", as Command-Tab and the Dock have it.
+        let title: String
+        let kept: Bool
+        var id: String { machine.uuidString + "\n" + key }
+    }
+
+    @Published private(set) var appsForMenu: [MenuApp] = []
+
+    /// The list made again: when an app opens or closes, and when one is
+    /// kept or no longer kept.
+    private func publishAppsForMenu() {
+        let pinned = pinnedBundles()
+        func isKept(_ machine: UUID, _ key: String) -> Bool {
+            pinned.contains { $0.info["AVMMachineID"] as? String == machine.uuidString && $0.info["AVMAppKey"] as? String == key }
+        }
+        var apps: [MenuApp] = []
+        var listed = Set<String>()
+        for (machine, open) in entries {
+            let machineName = VMStore.shared?.configurations.first { $0.id == machine }?.name
+                ?? MachineSessions.shared.session(for: machine)?.configuration.name ?? "Windows"
+            for (key, entry) in open {
+                let app = MenuApp(machine: machine, key: key, name: entry.name, title: "\(entry.name) (\(machineName))", kept: isKept(machine, key))
+                if listed.insert(app.id).inserted { apps.append(app) }
+            }
+        }
+        // Kept ones that aren't open now, so that they can be removed from here too.
+        for (url, info) in pinned {
+            guard let machine = UUID(uuidString: info["AVMMachineID"] as? String ?? ""), let key = info["AVMAppKey"] as? String else { continue }
+            let title = info["CFBundleName"] as? String ?? url.deletingPathExtension().lastPathComponent
+            let app = MenuApp(machine: machine, key: key, name: info["AVMAppName"] as? String ?? title, title: title, kept: true)
+            if listed.insert(app.id).inserted { apps.append(app) }
+        }
+        apps.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        if apps != appsForMenu { appsForMenu = apps }
+    }
+
+    /// The menu item for one app was chosen: kept, or no longer kept. What
+    /// happened is spoken either way, as nothing else is on screen to say it.
+    func toggleKept(_ app: MenuApp) {
+        Task {
+            let result: (ok: Bool, message: String, said: Bool)
+            if app.kept {
+                result = keepNoLonger(machine: app.machine, appKey: app.key)
+            } else {
+                result = await keep(machine: app.machine, appKey: app.key, name: app.name)
+            }
+            if !result.ok {
+                Announcer.shared.announce(result.message, tone: .failure)
+            } else if !result.said {
+                Announcer.shared.announce(app.kept ? "\(app.title) isn't in your Dock or Applications any more." : result.message, tone: .info)
+            }
+            publishAppsForMenu()
+        }
     }
 
     /// The Dock's own list (com.apple.dock persistent-apps), then the Dock
@@ -762,6 +923,12 @@ final class WindowsApps {
     }
 
     private static func setDockApps(_ apps: [[String: Any]]) {
+        // Never from a test job (2026-12-09, tenth audit #5.1): its machines
+        // and kept apps aren't the user's, and the Dock is.
+        guard testSupportFolder == nil else {
+            AVMLog.write("Windows apps: a test run; the Dock is left as it is", category: "WindowsApps")
+            return
+        }
         CFPreferencesSetAppValue("persistent-apps" as CFString, apps as CFArray, "com.apple.dock" as CFString)
         CFPreferencesAppSynchronize("com.apple.dock" as CFString)
         let dock = Process()
@@ -772,44 +939,179 @@ final class WindowsApps {
 
     // MARK: Opening an app from its Mac app (2026-10-30)
 
-    /// Its Mac app was opened, by a click in the Dock or Applications, or
-    /// Command-Shift-E in it: the machine started if it isn't running (its
-    /// keyboard in it, to sign in), then, once Windows is signed in, the
-    /// app opened or brought forward, and entered. Answers at once; the
-    /// rest is said as it happens.
-    func launch(machine: UUID, appKey: String, name: String) -> (ok: Bool, message: String) {
-        guard let config = VMStore.shared?.configurations.first(where: { $0.id == machine }) else {
-            return (false, "That machine isn't in Guest House any more.")
-        }
-        let job = machine.uuidString + "\n" + appKey
-        guard !launching.contains(job) else { return (true, "\(name) is opening already.") }
-        if MachineSessions.shared.session(for: machine) == nil {
-            if config.isATemplate { return (false, "\(config.name) is a template.") }
-            if let busy = MachineArchiveController.shared.busyMessage(for: config) { return (false, busy) }
-            BackgroundMode.shared.comeForward(announce: false)
-            _ = MachineSessions.shared.start(config, vmStore: VMStore.shared, focusLock: FocusLockManager.shared, takesKeyboard: true)
-            Announcer.shared.announce("Starting \(config.name) for \(name). Sign in to Windows when it asks, and \(name) opens.", tone: .info)
-        }
-        launching.insert(job)
-        Task {
-            defer { launching.remove(job) }
-            await finishLaunch(machine: machine, machineName: config.name, appKey: appKey, name: name)
-        }
-        return (true, "")
+    /// What Guest House answers the Mac app that asked for its Windows app.
+    /// `ok` false: refused, and the Mac app says `message` and shows its
+    /// window. `show`: Guest House hasn't gone into Windows yet, and the Mac
+    /// app shows `message` in its window if the person is still there;
+    /// `spoken`: Guest House has said it already; `failed`: it won't open.
+    nonisolated struct LaunchAnswer: Sendable {
+        var ok: Bool
+        var message = ""
+        var show = false
+        var spoken = false
+        var failed = false
     }
 
-    private func finishLaunch(machine: UUID, machineName: String, appKey: String, name: String) async {
+    /// Its Mac app was opened, by a click in the Dock or Applications, or
+    /// Command-Shift-E in it, or switched to with Command-Tab (`bySwitch`):
+    /// the machine started if it isn't running (its keyboard in it, to sign
+    /// in), then, once Windows is signed in, the app opened or brought
+    /// forward, and entered.
+    /// 2026-12-09, tenth audit #4.1 and #5.4: it answered "ok" at once
+    /// whatever the machine's state, so the Mac app, which shows its window
+    /// only for a "no", was left in front with no window and nothing said,
+    /// for minutes or for good, while its machine was shutting down, paused,
+    /// starting or at Windows' sign-in screen. Now a machine that can't take
+    /// it is refused with the reason, and otherwise the answer waits, up to
+    /// eight seconds, for one of: Guest House went into Windows, or it has
+    /// said why not yet. What was said goes back for the Mac app's window.
+    /// #5.5: a switch alone no longer starts a machine that is shut down.
+    /// #4.8: nor does anything go ahead under a question in Guest House.
+    func launch(machine: UUID, appKey: String, name: String, bySwitch: Bool = false) async -> LaunchAnswer {
+        guard let config = VMStore.shared?.configurations.first(where: { $0.id == machine }) else {
+            return LaunchAnswer(ok: false, message: "That machine isn't in Guest House any more.")
+        }
+        let job = machine.uuidString + "\n" + appKey
+        guard !launching.contains(job) else {
+            return LaunchAnswer(ok: true, message: launchWords[job] ?? "\(name) is opening already.", show: true)
+        }
+        if MachineSessions.questionIsOpen {
+            NSApp.activate(ignoringOtherApps: true)
+            return LaunchAnswer(ok: false, message: "Guest House is asking a question. Next: answer it, then switch to \(name) again.")
+        }
+        var startedHere = false
+        if let session = MachineSessions.shared.session(for: machine) {
+            switch session.vmState {
+            case .stopping:
+                return LaunchAnswer(ok: false, message: "\(config.name) is shutting down. Next: wait until it has shut down, then open \(name) again.")
+            case .paused:
+                return LaunchAnswer(ok: false, message: "\(config.name) is paused. Next: resume it from the Virtual Machines list, then open \(name) again.")
+            default:
+                break
+            }
+        } else {
+            if config.isATemplate { return LaunchAnswer(ok: false, message: "\(config.name) is a template, so it can't be started. Next: choose New Machine from Template in its row in the Virtual Machines list.") }
+            if let busy = MachineArchiveController.shared.busyMessage(for: config) { return LaunchAnswer(ok: false, message: busy) }
+            if bySwitch {
+                return LaunchAnswer(ok: false, message: "\(config.name) is shut down. Next: press Command-Shift-E here to start it and open \(name).")
+            }
+            BackgroundMode.shared.comeForward(announce: false)
+            _ = MachineSessions.shared.start(config, vmStore: VMStore.shared, focusLock: FocusLockManager.shared, takesKeyboard: true)
+            startedHere = true
+        }
+        launching.insert(job)
+        launchStates[job] = LaunchState()
+        if startedHere {
+            tell(job, "Starting \(config.name) for \(name). Sign in to Windows when it asks, and \(name) opens.", .info)
+        }
+        Task {
+            await finishLaunch(machine: machine, machineName: config.name, appKey: appKey, name: name, job: job, startedHere: startedHere)
+            launching.remove(job)
+            launchWords[job] = nil
+            launchStates[job]?.done = true
+            if launchStates[job]?.answered == true { launchStates[job] = nil }
+        }
+        // The answer: in Windows, or what was said instead. An app that is
+        // open already is in front in well under a second.
+        let asked = Date()
+        var answer = LaunchAnswer(ok: true, message: "\(name) isn't open yet. Guest House is still working on it.", show: true)
+        while Date().timeIntervalSince(asked) < 8 {
+            guard let state = launchStates[job] else { answer = LaunchAnswer(ok: true); break }
+            if state.entered { answer = LaunchAnswer(ok: true); break }
+            if let word = state.word {
+                answer = LaunchAnswer(ok: true, message: word, show: true, spoken: true, failed: state.failed)
+                break
+            }
+            if state.done { answer = LaunchAnswer(ok: true); break }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        launchStates[job]?.answered = true
+        if launchStates[job]?.done == true { launchStates[job] = nil }
+        return answer
+    }
+
+    /// Something to tell the person about a launch: said by Guest House, and
+    /// kept for the window of the Mac app that asked while it still waits
+    /// for its answer.
+    private func tell(_ job: String, _ message: String, _ tone: Announcer.Tone, failed: Bool = false) {
+        launchWords[job] = message
+        if launchStates[job]?.answered == false {
+            launchStates[job]?.word = message
+            launchStates[job]?.failed = failed
+        }
+        Announcer.shared.announce(message, tone: tone)
+    }
+
+    /// True when the person has gone on to another Mac app: neither Guest
+    /// House nor one of its Windows apps' Mac apps is in front.
+    private var personIsElsewhere: Bool {
+        if NSApp.isActive { return false }
+        guard let front = NSWorkspace.shared.frontmostApplication else { return false }
+        if front.processIdentifier == ProcessInfo.processInfo.processIdentifier { return false }
+        return front.bundleIdentifier?.hasPrefix(bundlePrefix) != true
+    }
+
+    private func finishLaunch(machine: UUID, machineName: String, appKey: String, name: String, job: String, startedHere: Bool) async {
         let started = Date()
         func session() -> VMSession? { MachineSessions.shared.session(for: machine) }
+        // Why the machine can't take it any more. Said, every time
+        // (2026-12-09, tenth audit #4.1: these returns were silent).
+        func stopped(_ state: VMRuntimeState?) -> String {
+            state == .stopping
+                ? "\(name) didn't open: \(machineName) is shutting down. Next: wait until it has shut down, then open \(name) again."
+                : "\(name) didn't open: \(machineName) isn't running any more. Next: start \(machineName), then open \(name) again."
+        }
         // Running, with the agent and the helper, within five minutes.
+        // What it is waiting for is said once; a start made here has said so.
+        var saidWaiting = startedHere
+        var triedAtOnce = false
         while Date().timeIntervalSince(started) < 300 {
-            guard let s = session(), s.vmState != .stopping else { return }
-            if s.vmState == .running, helperReady[machine] == s.manager.qemuPID { break }
-            if s.vmState == .running { _ = await ensureHelper(s.manager, machine: machine) }
+            guard let s = session(), s.vmState != .stopping else {
+                tell(job, stopped(session()?.vmState), .failure, failed: true)
+                return
+            }
+            if case .error = s.vmState {
+                tell(job, "\(name) didn't open: \(machineName) didn't start. Next: find \(machineName) in the Virtual Machines list for the reason, then open \(name) again.", .failure, failed: true)
+                return
+            }
+            let pid = s.manager.qemuPID
+            if s.vmState == .running, helperReady[machine] == pid { break }
+            if s.vmState == .running {
+                // The first look doesn't wait out a back-off (tenth audit
+                // #3.2): this is the person asking, not the 3-second watch.
+                _ = await ensureHelper(s.manager, machine: machine, ignoringBackOff: !triedAtOnce)
+                triedAtOnce = true
+                if helperReady[machine] == pid { continue }
+                // The install ran in Windows and failed, and isn't tried
+                // again before this launch gives up: said now, not after
+                // five minutes of "wasn't ready in time" (tenth audit #3.2).
+                if let failed = installFailed[machine], failed.script, failed.run == pid, failed.retry > started.addingTimeInterval(300) {
+                    tell(job, "\(name) didn't open: Guest House couldn't set up its helper in \(machineName)'s Windows. Next: enter \(machineName) and open \(name) from its Start menu. If this goes on, choose Help, then Report a Problem, to send the details.", .failure, failed: true)
+                    return
+                }
+            }
+            if !saidWaiting {
+                saidWaiting = true
+                switch session()?.vmState {
+                case .paused?:
+                    tell(job, "\(machineName) is paused. \(name) opens once you resume it from the Virtual Machines list.", .info)
+                case .running?:
+                    tell(job, "\(machineName) isn't ready for \(name) yet. \(name) opens once Windows has started and you're signed in.", .info)
+                default:
+                    tell(job, "\(machineName) is still starting. \(name) opens once it has started and you're signed in to Windows.", .info)
+                }
+            }
             try? await Task.sleep(for: .seconds(2))
         }
         guard let s = session(), s.vmState == .running, helperReady[machine] == s.manager.qemuPID else {
-            Announcer.shared.announce("\(name) didn't open: \(machineName) wasn't ready in time.", tone: .failure)
+            let state = session()?.vmState
+            if state == nil || state == .stopping {
+                tell(job, stopped(state), .failure, failed: true)
+            } else if state == .paused {
+                tell(job, "\(name) didn't open: \(machineName) is paused. Next: resume it from the Virtual Machines list, then open \(name) again.", .failure, failed: true)
+            } else {
+                tell(job, "\(name) didn't open: \(machineName) wasn't ready in time. Next: wait until \(machineName) has started and you're signed in to Windows, then open \(name) again.", .failure, failed: true)
+            }
             return
         }
         let manager = s.manager
@@ -825,78 +1127,207 @@ final class WindowsApps {
             try await Self.writeGuestFile(manager, Self.guestFolder + #"\requests\request-"# + id + ".txt",
                                           "\(id)\tlaunch\t\(appKey)\t\(Int(Date().timeIntervalSince1970))\n")
         } catch {
-            Announcer.shared.announce("\(name) didn't open: \(error.localizedDescription).", tone: .failure)
+            tell(job, "\(name) didn't open. Reason: \(error.localizedDescription) Next: make sure \(machineName) has finished starting, then open \(name) again.", .failure, failed: true)
             return
         }
         // The helper answers once Windows is signed in: ten minutes for
         // that, and its 90 seconds for a slow app's window. Looked for
-        // often at first, as Command-Shift-E in an open app is answered in
-        // a moment.
+        // often at first, as an app that is open already is answered in a
+        // moment.
         let asked = Date()
+        var saidWhyNotYet = false
+        var pausedLooks = 0
         while Date().timeIntervalSince(asked) < 720 {
-            try? await Task.sleep(for: Date().timeIntervalSince(asked) < 30 ? .milliseconds(250) : .seconds(1))
-            guard session()?.vmState == .running else { return }
-            guard let reply = try? await Self.readGuestFile(manager, replyPath) else { continue }
+            let pause: Duration = Date().timeIntervalSince(asked) < 30 && pausedLooks == 0 ? .milliseconds(250) : .seconds(1)
+            try? await Task.sleep(for: pause)
+            guard let now = session(), now.vmState == .running || now.vmState == .paused else {
+                tell(job, stopped(session()?.vmState), .failure, failed: true)
+                return
+            }
+            // Paused, by the Mac going to sleep or by the person: nothing
+            // answers until it's resumed. Said if it lasts (tenth audit
+            // #4.1: this ended the launch with nothing said).
+            if now.vmState == .paused {
+                pausedLooks += 1
+                if pausedLooks == 15 {
+                    tell(job, "\(machineName) is paused, so \(name) can't open yet. Next: resume \(machineName) from the Virtual Machines list.", .info)
+                }
+                continue
+            }
+            pausedLooks = 0
+            guard let reply = try? await Self.readGuestFile(manager, replyPath) else {
+                // No answer after five seconds: the helper isn't running,
+                // as no one is signed in, or the app is slow to open. Not
+                // after a start made here, which said to sign in.
+                if !saidWhyNotYet, !startedHere, Date().timeIntervalSince(asked) >= 5 {
+                    saidWhyNotYet = true
+                    let tasks = (try? await manager.agentRun("tasklist.exe", ["/fo", "csv", "/nh"], limit: .seconds(20)))?.lowercased()
+                    if let tasks, !tasks.contains("explorer.exe") {
+                        tell(job, FocusLockManager.shared?.holdsKeyboard(for: machine) == true
+                             ? "Windows in \(machineName) is waiting for you to sign in. \(name) opens once you have."
+                             : "Windows in \(machineName) is waiting for you to sign in. Next: switch to Guest House, press Command-Shift-E to enter \(machineName), and sign in. \(name) opens once you have.", .info)
+                    } else {
+                        tell(job, "\(name) is still opening in \(machineName).", .info)
+                    }
+                }
+                continue
+            }
             let parts = reply.trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t", maxSplits: 2).map(String.init)
             guard parts.first == id else { continue }
             lastLaunch = (appKey, parts.count > 1 && parts[1] == "ok" ? "ok" : (parts.count > 2 ? parts[2] : "failed"))
             if parts.count > 1, parts[1] == "ok" {
+                // 2026-12-09, tenth audit #4.2: this entered whenever
+                // Windows' answer came, up to 17 minutes after the click,
+                // over whatever Mac app the person had gone on to, and the
+                // rest of what they were typing went into Windows, after
+                // Guest House had said "Your keyboard stays where it is".
+                if personIsElsewhere {
+                    AVMLog.write("Windows apps: \(name) open in \(machineName); another Mac app is in front, so not entered", category: "WindowsApps")
+                    tell(job, "\(name) is open in \(machineName). Your keyboard stays where it is. Next: switch to Guest House and press Command-Shift-E to type in \(name).", .info)
+                    return
+                }
+                // #4.8: nor under a question or a sheet in Guest House, which
+                // would take every key while the lock said "Entering".
+                if MachineSessions.questionIsOpen {
+                    AVMLog.write("Windows apps: \(name) open in \(machineName); Guest House is asking a question, so not entered", category: "WindowsApps")
+                    tell(job, "\(name) is open in \(machineName), and Guest House is asking a question. Next: answer it, then press Command-Shift-E to type in \(name).", .info)
+                    return
+                }
                 AVMLog.write("Windows apps: \(name) open and in front in \(machineName); entering", category: "WindowsApps")
+                launchStates[job]?.entered = true
                 BackgroundMode.shared.comeForward(announce: false)
                 MachineSessions.shared.enter(machine)
             } else {
                 let why = parts.count > 2 ? String(parts[2].prefix(300)) : "it didn't open"
                 AVMLog.write("Windows apps: \(name) didn't open in \(machineName): \(why)", category: "WindowsApps")
-                Announcer.shared.announce("\(name) didn't open in Windows: \(Self.spokenReason(why)).", tone: .failure)
+                tell(job, "\(name) didn't open in Windows: \(Self.spokenReason(why)). Next: enter \(machineName) and look for \(name) there.", .failure, failed: true)
             }
             return
         }
-        Announcer.shared.announce("\(name) didn't open: Windows wasn't signed in within ten minutes. Open it again once you're signed in.", tone: .info)
+        tell(job, "\(name) didn't open: Windows wasn't signed in within ten minutes. Next: open it again once you're signed in.", .info, failed: true)
     }
 
     // MARK: The helper in Windows
 
-    func ensureHelper(_ manager: VMManager, machine: UUID) async -> Bool {
+    /// `ignoringBackOff`: a launch the person asked for tries now.
+    func ensureHelper(_ manager: VMManager, machine: UUID, ignoringBackOff: Bool = false) async -> Bool {
         guard !installing.contains(machine) else { return false }
         installing.insert(machine)
         defer { installing.remove(machine) }
-        let version = try? await Self.readGuestFile(manager, Self.guestFolder + #"\bin\version.txt"#)
+        guard manager.guestAgentSocketPath != nil else { return false }
+        // 2026-12-09, tenth audit #3.3: `try?` took three things for "not
+        // installed": the file is missing, the agent didn't answer, and the
+        // read failed. While Windows boots the read times out, and a
+        // current helper was then stopped, compiled again and registered
+        // again at the busiest moment of the boot. Now only an agent that
+        // answered goes on: with other contents, or with its own error (no
+        // such file; or one nobody can read, which the lockdown below
+        // mends, 2026-11-18). No answer: the next look asks again.
+        let version: String?
+        do {
+            version = try await Self.readGuestFile(manager, Self.guestFolder + #"\bin\version.txt"#)
+        } catch AVMError.qmpCommandFailed(_, _) {
+            version = nil
+        } catch {
+            return false
+        }
         if version?.trimmingCharacters(in: .whitespacesAndNewlines) == Self.helperVersion {
             helperReady[machine] = manager.qemuPID
+            installFailed[machine] = nil
+            installCutShort[machine] = nil
             noteWorking(.helperInstall, machine: machine, name: manager.machineName)
             return true
         }
-        if let failed = installFailed[machine], failed.run == manager.qemuPID, Date() < failed.retry { return false }
+        // After the version: an install that went on by itself and finished
+        // has written it, and is taken at once.
+        if let busy = installMayStillRun[machine], busy.run == manager.qemuPID, Date() < busy.until { return false }
+        if !ignoringBackOff, let failed = installFailed[machine], failed.run == manager.qemuPID, Date() < failed.retry { return false }
         guard let source = Bundle.main.url(forResource: "AVMWindowsApps", withExtension: "cs"),
               let code = try? String(contentsOf: source, encoding: .utf8) else {
             AVMLog.write("Windows apps: AVMWindowsApps.cs isn't in Guest House", category: "WindowsApps")
             return false
         }
-        var agentAnswered = false
+        // The script ran in Windows and failed there: ten minutes.
+        func scriptFailed(_ why: String) {
+            AVMLog.write("Windows apps: the helper didn't install: \(why); trying again in \(Int(Self.installRetry / 60)) minutes or at the next start", category: "WindowsApps")
+            installFailed[machine] = (manager.qemuPID, Date().addingTimeInterval(Self.installRetry), true)
+            installCutShort[machine] = nil
+            noteFailure(.helperInstall, machine: machine, name: manager.machineName)
+        }
+        // When the install script was sent to Windows, once it has been.
+        var installBegan: Date?
+        // An error after that says nothing of whether the script ended:
+        // it has the rest of its own limit, at least (installMayStillRun).
+        func installMayGoOn(since began: Date?, forAtLeast more: TimeInterval = 0) {
+            guard let began else { return }
+            let until = max(began.addingTimeInterval(Self.installLimit), Date().addingTimeInterval(more))
+            installMayStillRun[machine] = (manager.qemuPID, until)
+        }
         do {
-            _ = try await manager.agentRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", Self.prepareScript], limit: .seconds(60))
-            agentAnswered = true
+            // Its output is read (2026-12-09, tenth audit #3.1): it was
+            // thrown away, and folders that couldn't be made were found out
+            // only by the compiler.
+            let prepared = try await manager.agentRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", Self.prepareScript], limit: .seconds(60))
+            guard prepared.contains("AVM-PREPARED") else {
+                scriptFailed("its folders couldn't be made ready: \(prepared.suffix(600))")
+                return false
+            }
             try await Self.writeGuestFile(manager, Self.guestFolder + #"\bin\AVMWindowsApps.cs"#, code)
-            let output = try await manager.agentRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", Self.installScript], limit: .seconds(120))
+            installBegan = Date()
+            let output = try await manager.agentRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", Self.installScript], limit: .seconds(Self.installLimit))
+            // It ended, well or badly, and was seen to.
+            installMayStillRun[machine] = nil
             guard output.contains("AVM-INSTALLED") else {
-                AVMLog.write("Windows apps: the helper didn't install: \(output.prefix(600)); trying again in \(Int(Self.installRetry / 60)) minutes or at the next start", category: "WindowsApps")
-                installFailed[machine] = (manager.qemuPID, Date().addingTimeInterval(Self.installRetry))
-                noteFailure(.helperInstall, machine: machine, name: manager.machineName)
+                scriptFailed(String(output.prefix(600)))
                 return false
             }
             installFailed[machine] = nil
+            installCutShort[machine] = nil
             noteWorking(.helperInstall, machine: machine, name: manager.machineName)
             AVMLog.write("Windows apps: helper \(Self.helperVersion) installed in \(manager.machineName)", category: "WindowsApps")
             helperReady[machine] = manager.qemuPID
             return true
+        } catch AVMError.qmpCommandFailed(let why, _) where why.hasSuffix("took too long in the guest") {
+            // A script that ran out of time ran: the compile, most likely.
+            // It is still running in Windows: as long again before another.
+            installMayGoOn(since: installBegan, forAtLeast: Self.installLimit)
+            scriptFailed(why)
+            return false
+        } catch AVMError.qmpCommandFailed(let why, _) {
+            // 2026-12-09, review of the tenth audit's fixes: the agent
+            // answered, and its answer was no (Windows wouldn't run the
+            // command, or open the helper's source to write it). That is a
+            // failure in Windows, with ten minutes' wait as before the
+            // tenth audit. It came down to the catch below with the calls
+            // that got no answer, and was tried again every four minutes
+            // for the whole run, the lockdown's walk of the folder each time.
+            installMayGoOn(since: installBegan)
+            scriptFailed(why)
+            return false
+        } catch let error as CocoaError where error.code == .fileWriteUnknown {
+            // The same: Windows gave no file for the helper's source, or
+            // wrote only part of it (writeGuestFile's own two errors).
+            scriptFailed(error.localizedDescription)
+            return false
         } catch {
-            // Most often the agent isn't up yet; the next look tries again.
-            // Once it has answered, this is the compile running out of time.
-            if agentAnswered {
-                AVMLog.write("Windows apps: the helper didn't install: \(error.localizedDescription); trying again in \(Int(Self.installRetry / 60)) minutes or at the next start", category: "WindowsApps")
-                installFailed[machine] = (manager.qemuPID, Date().addingTimeInterval(Self.installRetry))
+            // Nothing was found wrong in Windows: a call to the agent got no
+            // answer, or couldn't be made (tenth audit #3.2). Soon again,
+            // and spoken of only once it has gone on as long as a script
+            // failure's first wait. Only these (2026-12-09, review of the
+            // tenth audit's fixes); what Windows refused is caught above.
+            installMayGoOn(since: installBegan)
+            var cut = installCutShort[machine].flatMap { $0.run == manager.qemuPID ? $0 : nil }
+                ?? CutShort(run: manager.qemuPID, wait: Self.cutShortRetry, since: Date())
+            // Not while the install script it lost touch with may still run.
+            var retry = Date().addingTimeInterval(cut.wait)
+            if let busy = installMayStillRun[machine], busy.run == manager.qemuPID { retry = max(retry, busy.until) }
+            AVMLog.write("Windows apps: the helper's install in \(manager.machineName) was cut short: \(error.localizedDescription); trying again in \(Int(retry.timeIntervalSinceNow.rounded(.up))) seconds", category: "WindowsApps")
+            installFailed[machine] = (manager.qemuPID, retry, false)
+            if Date().timeIntervalSince(cut.since) >= Self.installRetry {
                 noteFailure(.helperInstall, machine: machine, name: manager.machineName)
             }
+            cut.wait = min(cut.wait * 2, Self.longestCutShortRetry)
+            installCutShort[machine] = cut
             return false
         }
     }
@@ -930,6 +1361,15 @@ final class WindowsApps {
     /// the reset drops anything an account granted itself before the
     /// lockdown first ran, leaving SYSTEM and Administrators in full and
     /// Users reading; delete-child lets a helper remove a request it took.
+    /// The reset goes through the folder's children by name, and leaves out
+    /// sr-new-*, the folder Apply Saved Screen Reader Setup unpacks into
+    /// (2026-12-09, tenth audit #3.10): a helper install whose lockdown
+    /// landed between that folder being given to its user and its move into
+    /// the user's profile reset it to this folder's rules, Users reading
+    /// only, and NVDA could no longer save its settings. Its name can't be
+    /// guessed, and nothing here ever reads a folder of that name it didn't
+    /// make. /t only for folders: for a file it would look for the same
+    /// name in every folder beside it.
     /// The helper's own reasons, said as they are; anything else, which a
     /// program in the guest could have written to sound like a Mac prompt,
     /// is only logged (2026-11-10, fourth audit of 2026-11-09 #21).
@@ -938,7 +1378,7 @@ final class WindowsApps {
                      "Windows doesn't know that program", "it didn't open a window within 90 seconds", "it didn't open"]
         if known.contains(why) { return why }
         if why.hasPrefix("windows kept another window in front") { return "Windows kept another window in front" }
-        return "something in Windows stopped it; the details are in Guest House's log"
+        return "something in Windows stopped it; the details are in the diagnostic log"
     }
 
     static let lockDownScript = #"""
@@ -955,7 +1395,9 @@ final class WindowsApps {
         }
         icacls $avm /setowner '*S-1-5-18' /t /l /c /q | Out-Null
         icacls $avm /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' /l /c /q | Out-Null
-        icacls "$avm\*" /reset /t /l /c /q | Out-Null
+        Get-ChildItem -LiteralPath $avm -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -notlike 'sr-new-*' } | ForEach-Object {
+          if ($_.PSIsContainer) { icacls $_.FullName /reset /t /l /c /q | Out-Null } else { icacls $_.FullName /reset /l /c /q | Out-Null }
+        }
         if (Test-Path "$avm\apps") {
           icacls "$avm\apps" /grant '*S-1-5-32-545:(OI)(CI)M' /l /c /q | Out-Null
           Get-ChildItem "$avm\apps" -File -Force -ErrorAction SilentlyContinue | Where-Object { -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } | ForEach-Object { icacls $_.FullName /grant '*S-1-5-32-545:M' /l /c /q | Out-Null }
@@ -964,37 +1406,128 @@ final class WindowsApps {
         icacls "$avm\requests" /grant '*S-1-5-32-545:(DC)' /l /c /q | Out-Null
         """#
 
+    /// The lockdown, the folders, and old request files gone. Its last line
+    /// is AVM-PREPARED. The running helper is not touched here (2026-12-09,
+    /// tenth audit #3.1): it was stopped in this script, seconds before the
+    /// compiler wrote over its file, and whatever opened the program in
+    /// between (its task, still armed, or a scanner) made the compile fail,
+    /// with the old helper already gone.
     private static let prepareScript = lockDownScript + #"""
 
         $ErrorActionPreference = 'Stop'
         New-Item -ItemType Directory -Force 'C:\ProgramData\AVM\bin','C:\ProgramData\AVM\apps' | Out-Null
         icacls 'C:\ProgramData\AVM\apps' /grant '*S-1-5-32-545:(OI)(CI)M' /l | Out-Null
         Remove-Item -Force -ErrorAction SilentlyContinue 'C:\ProgramData\AVM\apps\request-*.txt'
-        $old = Get-Process AVMWindowsApps, AVMKeyboard -ErrorAction SilentlyContinue
-        $old | Stop-Process -Force
-        # Gone before its file is written over (2026-10-30: the first try
-        # after an update found it still held, "could not write to output
-        # file", and only the next try, a few seconds on, worked).
-        $old | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
+        'AVM-PREPARED'
         """#
 
     /// Compiled with Windows' own .NET Framework compiler (Arm64 where
     /// there is one), then the task at sign-in, started now.
+    /// 2026-12-09, tenth audit #3.1 (2026-12-08: "could not write to output
+    /// file" on an install 11 seconds after another): the compiler writes
+    /// to a folder of its own, bin\new, so a compile that fails leaves the
+    /// running helper as it was. Only then is the task turned off and
+    /// stopped, any helper still running stopped, and the new program put
+    /// in the old one's place: the old one moved aside (AVMWindowsApps.old.exe)
+    /// and put back if the new one can't be moved in (review of the tenth
+    /// audit's fixes: delete-then-move could leave none), tried a dozen
+    /// times half a second apart, stopping any helper found each time.
+    /// Registering the task turns it on again; if the swap never works the
+    /// old program is still there, and the old task is turned back on and
+    /// started.
+    /// #3.6: a helper for each person signed in (Parallel; with IgnoreNew
+    /// one running helper kept the task from starting for anyone else, and
+    /// the helper's own mutex already keeps it to one a session). The
+    /// restart after a failure stays, for a helper that crashes; the stop
+    /// goes through the task first, which isn't a failure.
     private static var installScript: String {
         #"""
         $ErrorActionPreference = 'Stop'
+        $bin = 'C:\ProgramData\AVM\bin'
+        $exe = "$bin\AVMWindowsApps.exe"
+        $newDir = "$bin\new"
+        $new = "$newDir\AVMWindowsApps.exe"
+        $aside = "$bin\AVMWindowsApps.old.exe"
         $csc = @('C:\Windows\Microsoft.NET\FrameworkArm64\v4.0.30319\csc.exe', 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
         if (-not $csc) { 'no C# compiler'; exit 1 }
-        & $csc /nologo /target:winexe /platform:anycpu /optimize /out:C:\ProgramData\AVM\bin\AVMWindowsApps.exe C:\ProgramData\AVM\bin\AVMWindowsApps.cs
-        if ($LASTEXITCODE -ne 0) { 'compile failed'; exit 1 }
+        New-Item -ItemType Directory -Force $newDir | Out-Null
+        if (Test-Path -LiteralPath $new) { [System.IO.File]::Delete($new) }
+        & $csc /nologo /target:winexe /platform:anycpu /optimize "/out:$new" "$bin\AVMWindowsApps.cs"
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $new)) { 'compile failed'; exit 1 }
+        $task = $null
+        try { $task = Get-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' -ErrorAction Stop } catch { }
+        if ($task) {
+          try { Disable-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' | Out-Null } catch { }
+          try { Stop-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' } catch { }
+        }
+        $swapped = $false
+        $why = ''
+        for ($i = 0; $i -lt 12 -and -not $swapped; $i++) {
+          $old = Get-Process AVMWindowsApps, AVMKeyboard -ErrorAction SilentlyContinue
+          if ($old) {
+            $old | Stop-Process -Force -ErrorAction SilentlyContinue
+            $old | Wait-Process -Timeout 2 -ErrorAction SilentlyContinue
+          }
+          try {
+            # 2026-12-09, review of the tenth audit's fixes: the task is
+            # never left pointing at a program that isn't there. The old
+            # one was deleted, then the new one moved in: a move that failed
+            # after a delete that worked (a scanner holding the new file)
+            # left no helper at all, and the task, turned back on below,
+            # started nothing, with the version file still naming the old
+            # helper. Now the old one is moved aside, and put back when the
+            # new one can't be moved in; one left aside by a try that
+            # stopped halfway is put back first. (Not File.Replace: without
+            # a backup name Windows may still lose the old file when the
+            # new one can't be renamed.)
+            if (-not (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $aside)) { [System.IO.File]::Move($aside, $exe) }
+            if (Test-Path -LiteralPath $aside) { [System.IO.File]::Delete($aside) }
+            $had = Test-Path -LiteralPath $exe
+            if ($had) { [System.IO.File]::Move($exe, $aside) }
+            try {
+              [System.IO.File]::Move($new, $exe)
+            } catch {
+              if ($had) { [System.IO.File]::Move($aside, $exe) }
+              throw
+            }
+            $swapped = $true
+          } catch {
+            $why = $_.Exception.Message
+            Start-Sleep -Milliseconds 500
+          }
+        }
+        if (-not $swapped) {
+          if (-not (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $aside)) {
+            try { [System.IO.File]::Move($aside, $exe) } catch { }
+          }
+          if ($task) {
+            try { Enable-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' | Out-Null } catch { }
+            try { Start-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' } catch { }
+          }
+          "the new helper could not take the place of the old one: $why"
+          exit 1
+        }
+        try { [System.IO.Directory]::Delete($newDir) } catch { }
+        try { if (Test-Path -LiteralPath $aside) { [System.IO.File]::Delete($aside) } } catch { }
         # AVM Keyboard (0.4.12) taken out again: it didn't work in Windows.
         # The Scancode Map it may have written is left as it is.
         Remove-Item -Force -ErrorAction SilentlyContinue 'C:\ProgramData\Microsoft\Windows\Start Menu\Programs\AVM Keyboard.lnk','C:\ProgramData\AVM\bin\AVMKeyboard.exe','C:\ProgramData\AVM\bin\AVMKeyboard.cs','C:\ProgramData\AVM\bin\AVMKeyboard.manifest'
-        $action = New-ScheduledTaskAction -Execute 'C:\ProgramData\AVM\bin\AVMWindowsApps.exe'
-        $trigger = New-ScheduledTaskTrigger -AtLogOn
-        $principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
-        $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
-        Register-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Lets Guest House on the Mac list the apps open in Windows and bring one forward.' -Force | Out-Null
+        try {
+          $action = New-ScheduledTaskAction -Execute 'C:\ProgramData\AVM\bin\AVMWindowsApps.exe'
+          $trigger = New-ScheduledTaskTrigger -AtLogOn
+          $principal = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Limited
+          $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
+          Register-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Lets Guest House on the Mac list the apps open in Windows and bring one forward.' -Force | Out-Null
+        } catch {
+          $why = $_.Exception.Message
+          if ($task) {
+            try { Enable-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' | Out-Null } catch { }
+            try { Start-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' } catch { }
+          }
+          "the task could not be set up: $why"
+          exit 1
+        }
+        try { Enable-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' | Out-Null } catch { }
         # At the sign-in screen there's no one to run it for, and Windows
         # refuses (2026-10-30 audit); it starts at sign-in anyway.
         try { Start-ScheduledTask -TaskPath '\AVM\' -TaskName 'Windows Apps' } catch { }

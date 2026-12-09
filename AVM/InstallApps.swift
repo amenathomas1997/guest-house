@@ -22,6 +22,10 @@ final class InstallApps: ObservableObject {
     /// One queue at a time: two installers at once make each other fail.
     @Published private(set) var current: String?
     @Published private(set) var remaining = 0
+    /// How the last run ended, in the words that were spoken (2026-12-09,
+    /// WCAG audit F7, criteria 4.1.3 and 3.3.1): which apps installed and
+    /// which didn't was said and nowhere shown. The window shows it.
+    @Published private(set) var lastResult: String?
     private var stopAfterThis = false
 
     /// The apps from `WindowsApp.all` already in the machine, or nil if it
@@ -64,6 +68,7 @@ final class InstallApps: ObservableObject {
         let name = machine.machineName
         stopAfterThis = false
         remaining = apps.count
+        lastResult = nil
         defer { current = nil; remaining = 0 }
         Announcer.shared.announce("Installing \(apps.count) \(apps.count == 1 ? "app" : "apps") in \(name). You can keep working while they install.", tone: .info)
         var done: [OfferedApp] = []
@@ -87,6 +92,7 @@ final class InstallApps: ObservableObject {
         if !failed.isEmpty { words += " These didn't install: \(failed.joined(separator: ", ")). Next: try them again, or get them from their makers. Guest House's log says why." }
         if restart { words += " \(machine.runningGuestOS == .windows ? "Windows" : name) needs a restart to finish." }
         Announcer.shared.announce(words, tone: failed.isEmpty ? .success : .failure)
+        lastResult = words
         return done
     }
 
@@ -164,6 +170,7 @@ struct InstallAppsCommand: ViewModifier {
             }
             .sheet(item: $window) { request in
                 InstallAppsView(machine: request.machine)
+                    .textSizeRoot()
             }
     }
 }
@@ -182,27 +189,40 @@ struct InstallAppsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("Install Apps in \(machine.machineName)")
-                .font(.title2)
-                .accessibilityAddTraits(.isHeader)
-                .accessibilityHeading(.h1)
-            Text(windows
-                 ? "Choose apps, and Guest House installs them in Windows one at a time, with no questions. Each comes from its maker, using the links and checksums in Microsoft's public package list. Windows needs to be connected to the internet."
-                 : "Choose apps, and Guest House installs them in \(system) one at a time, with no questions. Each comes from \(system)'s own software sources, through its own package manager. Only the apps those sources have are listed. \(system) needs to be connected to the internet.")
-                .fixedSize(horizontal: false, vertical: true)
-            if let current = installer.current {
-                Text("Installing \(current). \(installer.remaining) left, this one included.")
-            } else if !looked {
-                Text("Looking at what's already in \(windows ? "Windows" : system).")
-            } else if present == nil {
-                Text("Guest House couldn't see what's in \(windows ? "Windows" : system), so it can't tell which of these are already there.")
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): the heading and
+            // the words about the list scroll with the list. They stood
+            // over it, and at a larger text size they and the list's 280
+            // points were taller than the screen, with the buttons off it.
             ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
+                    Text("Install Apps in \(machine.machineName)")
+                        .font(TextSize.font(.title2))
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityHeading(.h1)
+                    // 2026-12-09, WCAG audit F19 (3.1.3): "checksums" and
+                    // "package manager" in plain words.
+                    Text(windows
+                         ? "Choose apps, and Guest House installs them in Windows one at a time, with no questions. Each comes from its maker, by the download link in Microsoft's public list of apps, and is checked to have arrived undamaged. Windows needs to be connected to the internet."
+                         : "Choose apps, and Guest House installs them in \(system) one at a time, with no questions. Each comes from \(system)'s own software sources, through the tool \(system) itself installs apps with, its package manager. Only the apps those sources have are listed. \(system) needs to be connected to the internet.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let current = installer.current {
+                        Text("Installing \(current). \(installer.remaining) left, this one included.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if !looked {
+                        Text("Looking at what's already in \(windows ? "Windows" : system).")
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if present == nil {
+                        Text("Guest House couldn't see what's in \(windows ? "Windows" : system), so it can't tell which of these are already there.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    // How the last run ended (F7): it was spoken only.
+                    if installer.current == nil, let result = installer.lastResult {
+                        Text("Last run: \(result)")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                     ForEach(OfferedApp.grouped(offered), id: \.group) { section in
                         Text(section.group)
-                            .font(.headline)
+                            .font(TextSize.font(.headline))
                             .padding(.top, 6)
                             .accessibilityAddTraits(.isHeader)
                             .accessibilityHeading(.h2)
@@ -216,9 +236,13 @@ struct InstallAppsView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                // Room for a focus ring at the edge of the scroll area.
+                .padding(4)
             }
-            .frame(minHeight: 280)
-            HStack {
+            .frame(minHeight: 440)
+            // On more rows when one is too narrow (SheetButtonRow,
+            // LinuxISODownload.swift).
+            SheetButtonRow {
                 if installer.current != nil {
                     Button("Stop After This App") { installer.stop() }
                 } else {
@@ -233,7 +257,6 @@ struct InstallAppsView: View {
                     .disabled(chosen.isEmpty)
                     .keyboardShortcut(.defaultAction)
                 }
-                Spacer()
                 Button("Done") { dismiss() }
                     .keyboardShortcut(.cancelAction)
                     .accessibilityHint("Closes this window. Apps being installed carry on.")

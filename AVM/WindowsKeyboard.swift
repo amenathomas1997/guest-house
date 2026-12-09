@@ -171,7 +171,7 @@ final class WindowsKeyboard {
             // again.
             if case .failure(.notEnabled(.requiresApproval)) = result {
                 AVMLog.write("Guest House: WindowsKeyboard — waiting for the helper's approval.")
-                Announcer.shared.announce("\(keyboardName) goes to Windows once Guest House's helper is allowed in Login Items.", tone: .info)
+                Announcer.shared.announce("\(keyboardName) goes to Windows once Guest House's helper is allowed in System Settings, under General, then Login Items and Extensions.", tone: .info)
                 if await USBHelperClient.shared.waitForApproval(while: { self.keyboardID == keyboardID && self.startGeneration == generation }) {
                     guard self.keyboardID == keyboardID, self.startGeneration == generation else { return }
                     result = await USBHelperClient.shared.holdKeyboard(keyboardID)
@@ -209,7 +209,7 @@ final class WindowsKeyboard {
                     self.keyboardID = nil
                     return
                 }
-                Announcer.shared.announce("\(keyboardName) can't be used for Windows. Reason: \(Self.reason(error)) It still types on the Mac.", tone: .failure)
+                Announcer.shared.announce("\(keyboardName) can't be used for Windows. Reason: \(Self.reason(error)) It still types on the Mac. Next: unplug it and plug it in again, or choose Restart USB Helper in the Virtual Machine menu.", tone: .failure)
                 self.keyboardID = nil
             }
         }
@@ -237,7 +237,7 @@ final class WindowsKeyboard {
         isHeld = false
         AVMLog.write("Guest House: WindowsKeyboard — the helper stopped while holding the keyboard.")
         guard !retriedAfterHelperLoss else {
-            Announcer.shared.announce("\(keyboardName) types on the Mac again: Guest House's helper stopped. Restart the machine to try again.", tone: .failure)
+            Announcer.shared.announce("\(keyboardName) types on the Mac again: Guest House's helper stopped. Next: restart the machine to try again.", tone: .failure)
             return
         }
         retriedAfterHelperLoss = true
@@ -364,7 +364,7 @@ final class WindowsKeyboard {
                 // Not "on the Mac" when it's in a machine already, through
                 // Bluetooth Devices (2026-10-29, sixth audit).
                 let whereNow = detail?.contains("in a virtual machine already") == true ? "" : " It still types on the Mac."
-                Announcer.shared.announce("\(keyboardName) can't be used for Windows. Reason: \(detail ?? "unknown.")\(whereNow)", tone: .failure)
+                Announcer.shared.announce("\(keyboardName) can't be used for Windows. Reason: \(detail ?? "Guest House's helper didn't say why.")\(whereNow) Next: unplug it and plug it in again, or choose Restart USB Helper in the Virtual Machine menu.", tone: .failure)
             }
             Task { await USBHelperClient.shared.releaseKeyboard() }
         }
@@ -398,7 +398,7 @@ final class WindowsKeyboard {
     private static func reason(_ error: USBHelperError) -> String {
         switch error {
         case .helper(_, let detail) where !detail.isEmpty: return detail
-        case .notEnabled: return "Guest House's helper isn't allowed yet; allow it in System Settings, General, Login Items."
+        case .notEnabled: return "Guest House's helper isn't allowed yet; allow it in System Settings, under General, then Login Items and Extensions."
         default: return "Guest House's helper didn't answer."
         }
     }

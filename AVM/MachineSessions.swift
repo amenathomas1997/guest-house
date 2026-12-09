@@ -117,7 +117,7 @@ final class MachineSessions: ObservableObject {
         if let vmStore, let focusLock, !windowless {
             windows[config.id] = MachineWindow(session: session, vmStore: vmStore, focusLock: focusLock)
         } else if windowless {
-            Announcer.shared.announce("Starting \(config.name) without a window. Enter it from Guest House's list to see it.", tone: .info)
+            Announcer.shared.announce("Starting \(config.name) without a window. Enter it from the Virtual Machines list to see it.", tone: .info)
         }
         // Not while the keyboard is in another machine (2026-10-28, code
         // review): made current at once, a machine started from the list
@@ -186,6 +186,15 @@ final class MachineSessions: ObservableObject {
         }
     }
 
+    /// A question or a sheet is open in Guest House: it takes every key, so
+    /// nothing asked for from outside Guest House may lock the keyboard into
+    /// a machine under it (2026-12-09, tenth audit #4.8: a machine's or a
+    /// Windows app's Mac app in Command-Tab did; ControlServer and
+    /// WindowsApps look here first). As showFirstTime below has it.
+    static var questionIsOpen: Bool {
+        NSApp.modalWindow != nil || NSApp.windows.contains { $0.attachedSheet != nil }
+    }
+
     /// Brings the machine's window forward and gives it the keyboard. A
     /// machine running without a window gets one now.
     func enter(_ id: UUID) {
@@ -194,7 +203,7 @@ final class MachineSessions: ObservableObject {
         // machine said "Entering" over a screen that took no keys.
         if session.vmState == .paused {
             // QEMU drops keys sent to a paused machine (2026-10-28, fifth audit).
-            Announcer.shared.announce("\(session.configuration.name) is paused. Nothing you type reaches it until you resume it from Guest House's list.", tone: .info)
+            Announcer.shared.announce("\(session.configuration.name) is paused. Nothing you type reaches it until you resume it from the Virtual Machines list.", tone: .info)
         }
         // Current first (2026-10-28, second review): a window made now for a
         // machine running without one otherwise saw the keyboard in another
@@ -436,11 +445,11 @@ final class MachineWindow: NSObject, NSWindowDelegate {
             show()
         } else if elsewhere {
             window.orderBack(nil)
-            Announcer.shared.announce("\(session.configuration.name) is running. Enter it from Guest House's list when you're ready.", tone: .info)
+            Announcer.shared.announce("\(session.configuration.name) is running. Enter it from the Virtual Machines list when you're ready.", tone: .info)
         } else if busy, session.entersOnFirstShow {
             session.entersOnFirstShow = false
             window.orderBack(nil)
-            Announcer.shared.announce("\(session.configuration.name) is running. Your keyboard stays where it is. \(away ? "Switch to Guest House and press" : "Press") Command Shift E to enter \(session.configuration.name) when you're ready.", tone: .info)
+            Announcer.shared.announce("\(session.configuration.name) is running. Your keyboard stays where it is. \(away ? "Switch to Guest House and press" : "Press") Command-Shift-E to enter \(session.configuration.name) when you're ready.", tone: .info)
         } else if !session.entersOnFirstShow {
             // Started when Guest House opened, with a keyboard of its own
             // (2026-10-28): its window opens, and the Mac's keyboard stays
@@ -450,8 +459,8 @@ final class MachineWindow: NSObject, NSWindowDelegate {
             // keyboard of its own.
             let name = session.configuration.name
             Announcer.shared.announce(latestConfiguration.windowsKeyboardID != nil
-                ? "\(name) is running. Your keyboard stays on the Mac; its own keyboard types into it. Enter \(name) from Guest House's list to use this keyboard there too."
-                : "\(name) is running. Your keyboard stays on the Mac. To use it there, switch to Guest House and enter \(name) from its list, or press Command Shift E.", tone: .info)
+                ? "\(name) is running. Your keyboard stays on the Mac; its own keyboard types into it. Enter \(name) from the Virtual Machines list to use this keyboard there too."
+                : "\(name) is running. Your keyboard stays on the Mac. To use it there, switch to Guest House and enter \(name) from the Virtual Machines list, or press Command-Shift-E.", tone: .info)
         } else {
             show()
         }
@@ -463,6 +472,7 @@ final class MachineWindow: NSObject, NSWindowDelegate {
         let root = VMView(session: session)
             .environmentObject(vmStore)
             .environmentObject(focusLock)
+            .textSizeRoot()
         window.contentViewController = NSHostingController(rootView: root)
         screenForPID = session.manager.qemuPID
     }
@@ -516,7 +526,7 @@ final class MachineWindow: NSObject, NSWindowDelegate {
         let name = session.configuration.name
         let alert = NSAlert()
         alert.messageText = "Close \(name)?"
-        alert.informativeText = "Shut Down asks \(name) to shut down, as its power button would. Keep Running hides this window; Enter \(name) in Guest House's main window brings it back."
+        alert.informativeText = "Shut Down asks \(name) to shut down, as its power button would. Keep Running hides this window; Enter \(name) in the Virtual Machines list brings it back."
         alert.addButton(withTitle: "Keep Running")
         alert.addButton(withTitle: "Shut Down")
         let saveable = session.canSave
@@ -536,7 +546,7 @@ final class MachineWindow: NSObject, NSWindowDelegate {
             // A failure is said (2026-10-28, fourth audit).
             Task {
                 do { try await session.stopGracefully() }
-                catch { Announcer.shared.announce("\(session.configuration.name) didn't shut down. Reason: \(error.localizedDescription)", tone: .failure) }
+                catch { Announcer.shared.announce("\(session.configuration.name) didn't shut down. Reason: \(error.localizedDescription) Next: choose Shut Down again, or Force Stop.", tone: .failure) }
             }
         case .alertThirdButtonReturn where saveable:
             Task { await session.saveAndStop() }

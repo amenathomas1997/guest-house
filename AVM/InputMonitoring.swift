@@ -41,7 +41,7 @@ enum InputMonitoring {
     }
 
     /// Where to turn it on, for a spoken line.
-    static let steps = "In System Settings, under Privacy & Security, then Input Monitoring, turn on Guest House."
+    static let steps = "In System Settings, under Privacy and Security, then Input Monitoring, turn on Guest House."
 
     /// Asks under way, with the alert up or waiting after it. One alert at a
     /// time, as the Login Items one: a second ask meanwhile (a keyboard for
@@ -72,7 +72,7 @@ enum InputMonitoring {
         // Said when it can come up unheard (2026-11-05 audit): as a machine
         // starts, with the keyboard in it and VoiceOver off.
         if FocusLockManager.shared?.isLocked == true, !NSWorkspace.shared.isVoiceOverEnabled {
-            Announcer.shared.announce("\(alert.messageText). Return chooses Open Input Monitoring; to hear the choices, turn VoiceOver on with Command F5." , tone: .info)
+            Announcer.shared.announce("\(alert.messageText). Return chooses Open Input Monitoring; to hear the choices, turn VoiceOver on with Command-F5." , tone: .info)
         }
         let open = alert.runModal() == .alertFirstButtonReturn
         guard open else {

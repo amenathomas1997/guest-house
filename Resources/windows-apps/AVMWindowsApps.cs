@@ -20,7 +20,10 @@
 //     ok or failed TAB what happened. Written while Windows is still at
 //     its sign-in screen, a request waits here for this helper, which
 //     starts at sign-in; one older than ten minutes is dropped, so an app
-//     never opens at some later sign-in nobody asked for. (A focus
+//     never opens at some later sign-in nobody asked for. Old means old
+//     both by the file's own age, by this Windows' clock, and by the
+//     Mac's time in the line (2026-12-09): either alone is wrong when
+//     Windows' clock is wrong, or is set in between. (A focus
 //     request, without the start, went with Guest House's enter-app.)
 //   - Replies older than fifteen minutes are deleted; Guest House has its answer.
 //
@@ -161,6 +164,16 @@ static class AVMWindowsApps
         catch (UnauthorizedAccessException) { return; }
         var sid = owner as SecurityIdentifier;
         bool fromSystem = sid != null && (sid.IsWellKnown(WellKnownSidType.LocalSystemSid) || sid.IsWellKnown(WellKnownSidType.BuiltinAdministratorsSid));
+        // When it was written, by this Windows' clock, read before the claim
+        // deletes the file (2026-12-09, tenth audit #3.8). Its age was the
+        // Mac's time in the line against this clock, so a Windows whose
+        // clock ran more than ten minutes ahead of the Mac's (another time
+        // zone, before Guest House has set it) refused every app that wasn't
+        // open yet as "too old".
+        DateTime written;
+        try { written = File.GetLastWriteTimeUtc(file); }
+        catch (IOException) { return; }
+        catch (UnauthorizedAccessException) { return; }
         if (!Claim(file)) return;
         string id = IdOf(file);
         if (!fromSystem) { Reply(id, "failed\tthe request was not from Guest House"); return; }
@@ -169,9 +182,22 @@ static class AVMWindowsApps
         string key = parts[2];
         IntPtr window = WindowOf(key, AppWindows(false));
         if (window != IntPtr.Zero) { Forward(id, window); return; }
+        // 2026-12-09, review of the tenth audit's fixes: too old only when
+        // both ages say so, the file's by this Windows' clock and the Mac's
+        // time in the line against this clock. Each alone is wrong when the
+        // clock is: the Mac's time when Windows runs ahead and hasn't been
+        // set yet (#3.8, above), the file's when Guest House sets the clock
+        // forward between the write and this read, which it does at every
+        // start, a few seconds after the request is written, while the
+        // request waits for the sign-in (Windows' time zone east of the
+        // Mac's: an hour or more forward, and every app refused). A request
+        // that is truly old is old by both. A line without the Mac's time
+        // goes by the file's age alone.
         long asked;
         long now = (long)(DateTime.UtcNow - new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
-        if (parts.Length < 4 || !long.TryParse(parts[3], out asked) || now - asked > 600) { Reply(id, "failed\tthe request was too old"); return; }
+        bool oldByFile = DateTime.UtcNow - written > TimeSpan.FromSeconds(600);
+        bool oldByMac = parts.Length < 4 || !long.TryParse(parts[3], out asked) || now - asked > 600;
+        if (oldByFile && oldByMac) { Reply(id, "failed\tthe request was too old"); return; }
         if (!KnownApp(key)) { Reply(id, "failed\tWindows doesn't know that program"); return; }
         Start(key);
         // A cold start in a virtual machine can be slow: up to 90 seconds,

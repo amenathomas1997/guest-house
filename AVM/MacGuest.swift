@@ -54,19 +54,19 @@ enum MacGuestConfiguration {
         } else {
             guard let data = try? Data(contentsOf: files.hardwareModel),
                   let loaded = VZMacHardwareModel(dataRepresentation: data) else {
-                throw MacGuestError("This macOS machine's hardware model is missing or damaged.")
+                throw MacGuestError("One of this macOS machine's own files, its hardware model, is missing or damaged. Next: delete the machine and make it again, or import a backup of it.")
             }
             model = loaded
         }
         guard model.isSupported else {
-            throw MacGuestError("This Mac can't run the version of macOS installed in this machine.")
+            throw MacGuestError("This Mac can't run the version of macOS installed in this machine. Next: update this Mac's macOS, then start it again.")
         }
         let platform = VZMacPlatformConfiguration()
         platform.hardwareModel = model
         platform.auxiliaryStorage = VZMacAuxiliaryStorage(url: files.auxiliaryStorage)
         guard let idData = try? Data(contentsOf: files.machineIdentifier),
               let identifier = VZMacMachineIdentifier(dataRepresentation: idData) else {
-            throw MacGuestError("This macOS machine's identifier is missing or damaged.")
+            throw MacGuestError("One of this macOS machine's own files, its identifier, is missing or damaged. Next: delete the machine and make it again, or import a backup of it.")
         }
         platform.machineIdentifier = identifier
 
@@ -174,11 +174,11 @@ final class MacInstaller: NSObject, URLSessionDownloadDelegate {
         return support.appendingPathComponent("macos-restore-images")
     }
 
-    /// Installs macOS into `config`'s folder: from `ipsw` if given, else
-    /// the newest macOS this Mac supports, from Apple.
     /// How many macOS installs are under way, for the quit question.
     @MainActor static var running = 0
 
+    /// Installs macOS into `config`'s folder: from `ipsw` if given, else
+    /// the newest macOS this Mac supports, from Apple.
     func install(_ config: VMConfiguration, ipsw: URL?) async throws {
         // Awake through the download and the install (audit of 2026-11-10 #11).
         KeepAwake.begin("mac-install-\(config.id.uuidString)", reason: "\(config.name) is installing macOS")
@@ -348,7 +348,7 @@ final class MacInstaller: NSObject, URLSessionDownloadDelegate {
                 return
             }
             if let error {
-                downloadContinuation?.resume(throwing: MacGuestError("The macOS download stopped. Reason: \(error.localizedDescription)"))
+                downloadContinuation?.resume(throwing: MacGuestError("The macOS download stopped. Reason: \(error.localizedDescription) Next: check your internet connection, then try again."))
                 downloadContinuation = nil
             }
             session.finishTasksAndInvalidate()
@@ -418,6 +418,12 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
     private var vzConfiguration: VZVirtualMachineConfiguration?
     private var window: NSWindow?
     private var name = "macOS"
+    /// A save is under way, from Save and Close, Save and Quit or avmctl
+    /// (2026-12-09, tenth audit #1.6, #1.18), until it ends either way.
+    private(set) var isSaving = false
+    /// That save has begun writing its file, so the file is its own to
+    /// remove if it fails (#1.6).
+    private var saveWroteFile = false
 
     func start(_ config: VMConfiguration, attempt: Int = 1, takesKeyboard: Bool = true) {
         if attempt == 1 { UsageCounts.note(.macMachineStarted) }   // fork-only-line
@@ -442,7 +448,11 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
             // and its saved session was deleted. It waits for the folder.
             if FileManager.default.fileExists(atPath: files.savedState.path),
                let path = config.sharedFolderPath, !path.isEmpty, config.sharedFolderURL == nil {
-                throw MacGuestError("\(config.name) is saved with its apps open, and its shared folder isn't there now: \(path). Next: connect the drive it's on, then Start again. Starting without it would lose what was open.")
+                // 2026-12-09, review of the tenth audit's fixes: the path,
+                // in the log. The words below stopped naming it (W9), and
+                // nothing else recorded which folder was looked for.
+                AVMLog.write("Guest House: MacGuest — \(config.name) is saved, and its shared folder isn't there: \(path)")
+                throw MacGuestError("\(config.name) is saved with its apps open, and its shared folder isn't there now. Next: connect the drive the folder is on, then Start again. Starting without it would lose what was open.")
             }
             clipboard = config.sharesClipboard ? (try? MacClipboard(vmFolder: files.folder)) : nil
             let vz = try MacGuestConfiguration.make(config, files: files, clipboardFolder: clipboard?.sharedDirectory)
@@ -478,7 +488,13 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
                 }
                 return
             }
-            Announcer.shared.announce("\(config.name) could not start. Reason: \(error.localizedDescription)", tone: .failure)
+            // 2026-12-09, WCAG audit W4 (3.3.3): each failure here now ends with a next step.
+            // 2026-12-09, review of the tenth audit's fixes: one next step.
+            // The errors thrown above and by MacGuestConfiguration.make end
+            // with their own "Next:", and "Next: try again" was added after
+            // it: "Next: connect the drive the folder is on… Next: try
+            // again." reasonSentence adds it only where there is none.
+            Announcer.shared.announce("\(config.name) could not start. Reason: \(reasonSentence(error, next: "try again. If it fails again, choose Help, then Report a Problem."))", tone: .failure)
         }
     }
 
@@ -528,7 +544,8 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
                     self.offerVoiceOverOnce(config)
                 }
             case .failure(let error):
-                self.ended(spoken: "\(config.name) could not start. Reason: \(error.localizedDescription)", tone: .failure)
+                // One next step, as in start (2026-12-09, review of the tenth audit's fixes).
+                self.ended(spoken: "\(config.name) could not start. Reason: \(reasonSentence(error, next: "try again. If it fails again, choose Help, then Report a Problem."))", tone: .failure)
             }
         }
     }
@@ -537,8 +554,11 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
 
     /// The machine as it was when saved, running again in seconds instead
     /// of a 3-minute start. The saved file is used once: it's deleted as
-    /// soon as the machine runs from it (the disk moves on from there), or
-    /// if it can't be used, and then the machine starts as usual.
+    /// soon as the machine runs from it (the disk moves on from there). One
+    /// that can't be used is kept, and the user is asked (since the fifth
+    /// audit of 2026-11-09): only Start Fresh, or Discard Session, deletes
+    /// it, and then the machine starts as usual. (2026-12-09, tenth audit:
+    /// this said it was deleted whenever it couldn't be used.)
     @available(macOS 14.0, *)
     private func resume(_ machine: VZVirtualMachine, config: VMConfiguration, files: MacGuestFiles) {
         Announcer.shared.announce("Resuming \(config.name) where you left it.", tone: .info)
@@ -632,7 +652,9 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
     /// True if this machine can be saved and resumed (macOS 14 and later,
     /// and a configuration Apple's framework can save).
     var canSave: Bool {
-        guard #available(macOS 14.0, *), let machine, let vzConfiguration,
+        // Not while one save is under way (2026-12-09, tenth audit #1.6):
+        // the machine is paused then, which read as "can be saved".
+        guard #available(macOS 14.0, *), !isSaving, let machine, let vzConfiguration,
               machine.state == .running || machine.state == .paused else { return false }
         do {
             try vzConfiguration.validateSaveRestoreSupport()
@@ -647,14 +669,31 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
     /// resumes it. `done` gets whether it was saved.
     func saveAndStop(done: @escaping @MainActor (Bool) -> Void) {
         guard #available(macOS 14.0, *), let machine, let files else { done(false); return }
+        // One save at a time, and only a machine that can be saved
+        // (2026-12-09, tenth audit #1.6): a second Save and Close, answered
+        // while a save from avmctl or a quit was writing, failed at its
+        // pause, and its clean-up removed the file the first save was
+        // writing and said "couldn't be saved"; the first then said "is
+        // saved", and the next Start was a cold one. Callers say why
+        // (the window's question, the quit, avmctl).
+        guard canSave else {
+            AVMLog.write("Guest House: MacGuest — a save was asked for \(isSaving ? "while one is under way" : "of a machine that can't be saved now"); not started.")
+            done(false)
+            return
+        }
+        isSaving = true
+        saveWroteFile = false
         if keyboardInGuest { leave() }
         Announcer.shared.announce("Saving \(name).", tone: .info)
         let finish: @MainActor (Error?) -> Void = { [weak self] error in
             guard let self else { done(false); return }
             if let error {
                 AVMLog.write("Guest House: MacGuest — couldn't save: \(error.localizedDescription)")
-                try? FileManager.default.removeItem(at: files.savedState)
-                Announcer.shared.announce("\(self.name) couldn't be saved. Reason: \(error.localizedDescription)", tone: .failure)
+                // Only the file this save began to write (#1.6): a pause
+                // that failed wrote nothing.
+                if self.saveWroteFile { try? FileManager.default.removeItem(at: files.savedState) }
+                self.isSaving = false
+                Announcer.shared.announce("\(self.name) couldn't be saved. Reason: \(error.localizedDescription) Next: try again. If it fails again, choose Help, then Report a Problem.", tone: .failure)
                 if machine.state == .paused { machine.resume { _ in } }
                 done(false)
                 return
@@ -669,7 +708,8 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
                 }
             }
         }
-        let save = {
+        let save: @MainActor () -> Void = { [weak self] in
+            self?.saveWroteFile = true
             machine.saveMachineStateTo(url: files.savedState) { error in
                 DispatchQueue.main.async { MainActor.assumeIsolated { finish(error) } }
             }
@@ -724,6 +764,13 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
     /// Asks macOS in the machine to shut down, as its power button would.
     func shutDown() {
         guard let machine else { return }
+        // Its own words during a save (2026-12-09, tenth audit #1.18): the
+        // machine is paused then and can't take a stop request, and "is
+        // still starting" was said of it.
+        if isSaving {
+            Announcer.shared.announce("\(name) is being saved, and turns off when that's done.", tone: .info)
+            return
+        }
         // Not a force stop while it's starting or resuming (2026-10-28,
         // fourth audit): macOS can't take a stop request then, and pulling
         // the plug deleted its saved session.
@@ -745,7 +792,7 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
             // Only if it did stop (2026-10-28, fourth audit).
             if let error {
                 AVMLog.write("Guest House: MacGuest — stop refused: \(error.localizedDescription)")
-                Announcer.shared.announce("\(self?.name ?? "macOS") couldn't be turned off yet. Reason: \(error.localizedDescription)", tone: .failure)
+                Announcer.shared.announce("\(self?.name ?? "macOS") couldn't be turned off yet. Reason: \(error.localizedDescription) Next: try Force Stop again in a moment. If it fails again, choose Help, then Report a Problem.", tone: .failure)
                 return
             }
             self?.ended(spoken: "\(self?.name ?? "macOS") was turned off.", tone: .info)
@@ -768,7 +815,7 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
         if entersOnStart {
             enterUnlessInAnotherMachine()
         } else {
-            Announcer.shared.announce("Enter it from Guest House's list to use the keyboard there.", tone: .info)
+            Announcer.shared.announce("Enter it from the Virtual Machines list to use the keyboard there.", tone: .info)
         }
     }
 
@@ -1022,7 +1069,9 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
         // The bar VoiceOver can read, above the screen.
         let status = NSTextField(labelWithString: "")
         status.setAccessibilityLabel("Keyboard status")
-        let give = NSButton(title: "Give \(title) the Keyboard", target: self, action: #selector(giveKeyboard))
+        // 2026-12-09, WCAG audit W6 (3.2.4): "Enter", as the Virtual Machines
+        // list and the menu say it; this button was "Give … the Keyboard".
+        let give = NSButton(title: "Enter \(title)", target: self, action: #selector(giveKeyboard))
         giveButton = give
         let voiceOver = NSButton(title: "Turn On VoiceOver in \(guestName)", target: self, action: #selector(voiceOverPressed))
         voiceOver.setAccessibilityHelp("Gives \(guestName) the keyboard and passes it your next Command-F5, which starts its VoiceOver on any screen. Command-Option-Shift-V.")
@@ -1164,7 +1213,19 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
             case .alertSecondButtonReturn: shutDown()
             case .alertThirdButtonReturn: forceStop()
             case NSApplication.ModalResponse(rawValue: NSApplication.ModalResponse.alertThirdButtonReturn.rawValue + 1) where saveable:
-                saveAndStop { _ in }
+                // Looked at again now the question is answered (2026-12-09,
+                // tenth audit #1.6), as the quit's question does: a save
+                // from avmctl or a quit may have begun, or the machine
+                // ended, while it was up.
+                if machine == nil {
+                    break
+                } else if isSaving {
+                    Announcer.shared.announce("\(name) is already being saved, and closes when that's done.", tone: .info)
+                } else if !canSave {
+                    Announcer.shared.announce("\(name) can't be saved right now. Next: try again in a moment, or choose Shut Down.", tone: .info)
+                } else {
+                    saveAndStop { _ in }
+                }
             default: break
             }
             return false
@@ -1177,7 +1238,7 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
     }
 
     nonisolated func virtualMachine(_ virtualMachine: VZVirtualMachine, didStopWithError error: Error) {
-        MainActor.assumeIsolated { ended(spoken: "\(name) stopped unexpectedly. Reason: \(error.localizedDescription)", tone: .failure) }
+        MainActor.assumeIsolated { ended(spoken: "\(name) stopped unexpectedly. Reason: \(error.localizedDescription) Next: start it again. If it happens again, choose Help, then Report a Problem.", tone: .failure) }
     }
 
     /// `spoken` nil: closed quietly, to be started again at once.
@@ -1198,6 +1259,7 @@ final class MacGuestRunner: NSObject, ObservableObject, VZVirtualMachineDelegate
         vzConfiguration = nil
         machineView = nil
         statusLabel = nil
+        isSaving = false
         if keyboardInGuest { MacVoiceOver.restoreAfterGuest() }
         let hadKeyboard = keyboardInGuest
         keyboardInGuest = false

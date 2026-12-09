@@ -36,18 +36,35 @@ mkdir -p "$OUT"
 . "$REPO_ROOT/Tools/avm-own-copy.sh"
 LAST="debian-camera debian-microphone debian-two debian-finder"
 COPIES=()
+# 2026-12-09 (the audit of 2026-11-05, #24): each group's exit status is
+# kept, and a failed app copy is a failure. A group that never ran (no
+# copy, no app, stopped part way) has no failed test in its log, so the
+# count below read it as nothing wrong.
+GROUP_PIDS=(); GROUP_NAMES=(); ENDED=(); BROKEN=0
 "$REPO_ROOT/Tools/run-all-tests.sh" --app "$APP" ${PASS[@]+"${PASS[@]}"} --out "$OUT/main" \
     --only "unit accessibility monitors windows update tour screen-reader-downloads" > "$OUT/main.log" 2>&1 < /dev/null &
+GROUP_PIDS+=($!); GROUP_NAMES+=(main)
 group() {
     local name="$1"; shift
-    avm_own_copy "$APP" "par$name" always
+    if ! avm_own_copy "$APP" "par$name" always || [ ! -x "$AVM_COPY/Contents/MacOS/Guest House" ]; then
+        [ -z "$AVM_COPY_DIR" ] || COPIES+=("$AVM_COPY_DIR")
+        echo "Couldn't make a copy of Guest House for the $name group, so none of its tests ran." > "$OUT/$name.log"
+        ENDED+=("$name:1")
+        return
+    fi
     COPIES+=("$AVM_COPY_DIR")
     "$REPO_ROOT/Tools/run-all-tests.sh" --app "$AVM_COPY" ${PASS[@]+"${PASS[@]}"} --out "$OUT/$name" "$@" > "$OUT/$name.log" 2>&1 < /dev/null &
+    GROUP_PIDS+=($!); GROUP_NAMES+=("$name")
 }
 group debian --only debian --skip "$LAST"
 for distro in ubuntu fedora kali almalinux rocky opensuse; do group "$distro" --only "$distro"; done
-wait
+i=0
+for pid in "${GROUP_PIDS[@]}"; do
+    wait "$pid"; ENDED+=("${GROUP_NAMES[$i]}:$?")
+    i=$((i + 1))
+done
 "$REPO_ROOT/Tools/run-all-tests.sh" --app "$APP" ${PASS[@]+"${PASS[@]}"} --out "$OUT/last" --only "$LAST" > "$OUT/last.log" 2>&1 < /dev/null
+ENDED+=("last:$?")
 for copy in ${COPIES[@]+"${COPIES[@]}"}; do rm -rf "$copy"; done
 echo
 FAILED=0; PASSED=0
@@ -56,5 +73,19 @@ for log in "$OUT"/*.log; do
     p="$(grep -c '… PASSED' "$log")"; f="$(grep -cE '… (FAILED|TIMED OUT|NO VERDICT)' "$log")"
     PASSED=$((PASSED + p)); FAILED=$((FAILED + f))
 done
-echo "$PASSED passed, $FAILED failed. Outputs: $OUT"
-[ "$FAILED" = 0 ] && [ "$PASSED" -gt 0 ]
+# A group that ended badly without getting as far as its report: its tests
+# did not run. (One that reported, with nothing but skips, is as before.)
+for ended in "${ENDED[@]}"; do
+    name="${ended%%:*}"; status="${ended##*:}"
+    [ "$status" != 0 ] || continue
+    grep -qE '^[0-9]+ passed, [0-9]+ failed, ' "$OUT/$name.log" 2>/dev/null && continue
+    BROKEN=$((BROKEN + 1))
+    echo "   FAILED     the $name group did not run to its report (exit status $status): $(tail -1 "$OUT/$name.log" 2>/dev/null | cut -c1-120)"
+done
+if [ "$BROKEN" = 0 ]; then
+    echo "$PASSED passed, $FAILED failed. Outputs: $OUT"
+else
+    echo "$PASSED passed, $FAILED failed, and $BROKEN groups did not run. Outputs: $OUT"
+    echo "Next: read the log of each group named above in $OUT, then run this again."
+fi
+[ "$FAILED" = 0 ] && [ "$BROKEN" = 0 ] && [ "$PASSED" -gt 0 ]

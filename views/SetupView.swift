@@ -181,6 +181,57 @@ struct SetupView: View {
     @State private var windowsUserName: String = NSUserName()
     @State private var windowsPassword: String = ""
     @State private var windowsPasswordConfirm: String = ""
+    /// "Show the password" (2026-12-09, WCAG audit F20), for Windows' two
+    /// password fields and for Linux's.
+    @State private var showWindowsPassword = false
+    @State private var showLinuxPassword = false
+
+    /// A control's rule or what follows from it, shown under the control
+    /// (2026-12-09, WCAG audit F4, criteria 3.3.2 and 3.3.5): it was in the
+    /// accessibility hint alone, which only VoiceOver gives. The hint
+    /// stays, so these words are hidden from VoiceOver, which would say
+    /// them twice.
+    private func shownHint(_ text: String) -> some View {
+        Text(text)
+            .font(TextSize.font(.callout))
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityHidden(true)
+    }
+
+    /// A field's name, shown over it for people who see the wizard: a
+    /// placeholder is gone once something is typed, and these fields come
+    /// filled in. Hidden from VoiceOver, which hears the field's own name.
+    private func shownName(_ text: String) -> some View {
+        Text(text)
+            .fixedSize(horizontal: false, vertical: true)
+            .accessibilityHidden(true)
+    }
+
+    /// A password field that can show what was typed (2026-12-09, WCAG
+    /// audit F20, criterion 3.3.6): with "Show the password" on it is a
+    /// plain field, with the same name and hint.
+    private func passwordField(_ prompt: String, text: Binding<String>, shown: Bool, label: String, hint: String) -> some View {
+        Group {
+            if shown {
+                TextField(prompt, text: text)
+            } else {
+                SecureField(prompt, text: text)
+            }
+        }
+        .textFieldStyle(.roundedBorder)
+        // 2026-12-09, review of the WCAG fixes: no text content type here,
+        // nor on the user name fields. The audit's F14 (1.3.5) had marked
+        // them .password and .username, which is what asks macOS Password
+        // AutoFill to offer the person's saved sign-ins in these fields,
+        // and to save what is typed. This is an account inside a virtual
+        // machine, kept in the machine's folder only encoded: a real
+        // password must never be offered for it. 1.3.5 is about fields
+        // that collect the person's OWN details; it is answered by the
+        // one that does, "Your name" (.name, personNameContentType), and
+        // by each field's name, shown and spoken.
+        .accessibilityLabel(label)
+        .accessibilityHint(hint)
+    }
 
     /// "Ubuntu", "Debian" or "Fedora": the Linux the chosen installer is
     /// (2026-10-26).
@@ -238,7 +289,7 @@ struct SetupView: View {
         VStack(spacing: 24) {
 
             Text("Setup Wizard")
-                .font(.largeTitle)
+                .font(TextSize.font(.largeTitle))
                 .accessibilityAddTraits(.isHeader)
 
             VStack(alignment: .leading, spacing: 20) {
@@ -250,7 +301,7 @@ struct SetupView: View {
                     // VoiceOver read the two as plain text and a field it
                     // didn't clearly call a text field. Its hint says to type.
                     Text("Virtual Machine Name")
-                        .font(.headline)
+                        .font(TextSize.font(.headline))
                         .accessibilityHidden(true)
                     TextField("For example: My Windows 11", text: $vmName)
                         .textFieldStyle(.roundedBorder)
@@ -262,7 +313,7 @@ struct SetupView: View {
                 // CPU Count
                 VStack(alignment: .leading, spacing: 6) {
                     Text("CPU Cores: \(cpuCount)")
-                        .font(.headline)
+                        .font(TextSize.font(.headline))
                         .accessibilityLabel("CPU cores: \(cpuCount)")
                     // Labelled once (2026-10-26, accessibility audit): SwiftUI
                     // speaks a stepper's hidden title and then its
@@ -273,22 +324,24 @@ struct SetupView: View {
                     Stepper(value: $cpuCount, in: 2...maxCPUCount) { Text("CPU cores") }
                         .labelsHidden()
                         .accessibilityHint("Adjust with arrow keys. Minimum 2, maximum \(maxCPUCount)")
+                    shownHint("From 2 to \(maxCPUCount).")
                 }
 
                 // Memory
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Memory: \(ramSizeGB) GB")
-                        .font(.headline)
+                        .font(TextSize.font(.headline))
                         .accessibilityLabel("Memory: \(ramSizeGB) gigabytes")
                     Stepper(value: $ramSizeGB, in: 4...maxMemoryInGB, step: 2) { Text("Memory in gigabytes") }
                         .labelsHidden()
                         .accessibilityHint("Adjust with arrow keys. Minimum 4 GB, maximum \(maxMemoryInGB) GB")
+                    shownHint("From 4 to \(maxMemoryInGB) GB.")
                 }
 
                 // Disk Size
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Disk Size: \(diskSizeGB) GB")
-                        .font(.headline)
+                        .font(TextSize.font(.headline))
                         .accessibilityLabel("Disk size: \(diskSizeGB) gigabytes")
                     Stepper(value: $diskSizeGB, in: 40...max(40, maxDiskInGB), step: 10) { Text("Disk size in gigabytes") }
                         .labelsHidden()
@@ -297,6 +350,9 @@ struct SetupView: View {
                         .accessibilityHint(maxDiskInGB < 40
                             ? "There isn't room for a 40 GB disk where this machine is stored. Choose another drive, or free some space."
                             : "Adjust with arrow keys. Minimum 40 GB, maximum \(maxDiskInGB) GB based on available space")
+                    shownHint(maxDiskInGB < 40
+                        ? "There isn't room for a 40 GB disk where this machine is stored. Choose another drive, or free some space."
+                        : "From 40 to \(maxDiskInGB) GB, the most that fits in the free space.")
                 }
 
                 storageSection
@@ -311,27 +367,35 @@ struct SetupView: View {
 
                 // Installer
                 VStack(alignment: .leading, spacing: 6) {
+                    // 2026-12-09, WCAG audit F12 (1.3.1, 2.4.10): a heading
+                    // for VoiceOver too, as the wizard's other sections are.
                     Text("Installer Image")
-                        .font(.headline)
-                    Text("Required: an ISO file with the Windows 11 for ARM installer, Ubuntu Desktop for ARM, the Debian arm64 installer, or the Fedora Everything netinstall for aarch64. Download one here, or choose one you have.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(TextSize.font(.headline))
+                        .accessibilityAddTraits(.isHeader)
+                    // 2026-12-09, WCAG audit F1 (1.4.3, 1.4.6): in this file,
+                    // text that tells something is callout size in the
+                    // text's own colour; it was small, grey, or both.
+                    // And F19 (3.1.3, 3.1.4): "an ISO file" in plain words.
+                    Text("Required: a Windows or Linux installer file, ending in .iso: Windows 11 for ARM, or Ubuntu Desktop, Debian, Fedora or another Linux made for ARM computers (also written arm64 or aarch64). Download one here, or choose one you have.")
+                        .font(TextSize.font(.callout))
+                        .fixedSize(horizontal: false, vertical: true)
 
                     if let url = installerURL {
                         Text("\(url.lastPathComponent)\(installerKindText.map { ". \($0)" } ?? "")")
-                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                             .accessibilityLabel("Selected installer: \(url.lastPathComponent)\(installerKindText.map { ". \($0)" } ?? "")")
                     } else {
                         Text("No installer selected")
-                            .foregroundStyle(.secondary)
                             .accessibilityLabel("No installer image selected")
                     }
 
-                    HStack {
+                    // They wrap in a narrow window or at a larger text size
+                    // (F10); in one row they were cut.
+                    FlowLayout(spacing: 8, lineSpacing: 6) {
                         Button("Choose Installer Image") {
                             showingFilePicker = true
                         }
-                        .accessibilityHint("Opens a file picker to select your Windows or Linux installer ISO")
+                        .accessibilityHint("Opens a file picker to choose your Windows or Linux installer file, ending in .iso")
 
                         // 2026-10-25, roadmap item 9.
                         Button("Download Windows 11 for ARM…") {
@@ -344,7 +408,7 @@ struct SetupView: View {
                         Button("Download Linux…") {
                             showingLinuxDownload = true
                         }
-                        .accessibilityHint("Downloads a Linux installer from the distribution's own server, checks it, and picks it for you")
+                        .accessibilityHint("Downloads a Linux installer from its maker's own server, checks it, and picks it for you")
                     }
                 }
 
@@ -367,12 +431,21 @@ struct SetupView: View {
                         switch notice.kind {
                         case .guidance:
                             Text(notice.message)
-                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .accessibilityLabel(notice.message)
                         case .failure:
-                            Text(notice.message)
-                                .foregroundStyle(.red)
-                                .accessibilityLabel("Error: \(notice.message)")
+                            // 2026-12-09, WCAG audit F2 (1.4.3, 1.4.6): the
+                            // words in the text's own colour, with "Error:"
+                            // shown as VoiceOver already heard it; the red
+                            // is on a sign beside them, not on the words.
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.red)
+                                    .accessibilityHidden(true)
+                                Text("Error: \(notice.message)")
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityLabel("Error: \(notice.message)")
+                            }
                         }
                     }
                 }
@@ -396,7 +469,7 @@ struct SetupView: View {
                 }
                 .disabled(isCreating)
                 .accessibilityLabel(isCreating ? "Creating virtual machine, please wait" : "Create Virtual Machine")
-                .accessibilityHint("Saves your settings and creates the virtual machine. You can start it from the main screen.")
+                .accessibilityHint("Saves your settings and creates the virtual machine. You can start it from the Virtual Machines list.")
                 .keyboardShortcut(.return, modifiers: .command)
             }
         }
@@ -410,12 +483,14 @@ struct SetupView: View {
         }
         .sheet(isPresented: $showingLinuxDownload) {
             LinuxDownloadView(downloader: linuxDownloader)
+                .textSizeRoot()
         }
         .sheet(isPresented: $showingISODownload) {
             ISODownloadView(assistant: isoDownloader, automatic: windowsAutoDownloader) { url in
                 installerURL = url
                 identifyInstaller(url)
             }
+            .textSizeRoot()
         }
         .onAppear {
             // A download that finishes in the background picks itself.
@@ -459,12 +534,12 @@ struct SetupView: View {
     private var storageSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Where to Store It")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text(storageDescription)
-                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityLabel("Stored: \(storageDescription)")
-            HStack {
+            FlowLayout(spacing: 8, lineSpacing: 6) {
                 Button("Choose a Folder or Drive…") {
                     chooseStorageFolder()
                 }
@@ -525,11 +600,11 @@ struct SetupView: View {
     private var windowsEditionSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Windows Edition")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text("Choose the edition your Windows license is for. If you're not sure, choose Pro. Guest House checks that the installer has it before installing.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(TextSize.font(.callout))
+                .fixedSize(horizontal: false, vertical: true)
             // The picker's own title names it (2026-10-26, accessibility
             // audit): with labelsHidden SwiftUI still speaks the title, and
             // an accessibilityLabel that repeats it was said twice
@@ -560,20 +635,22 @@ struct SetupView: View {
     private var screenReaderSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Screen Readers")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text("Windows Setup speaks with Narrator. Guest House can also install one of these, downloaded from its maker, so it's talking when you first sign in. Choosing one turns the other off: installed together, both started at every sign-in and talked over each other.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(TextSize.font(.callout))
+                .fixedSize(horizontal: false, vertical: true)
             Toggle("Install NVDA (free, from NV Access)", isOn: $installNVDA)
                 .onChange(of: installNVDA) { on in if on, installJAWS { installJAWS = false } }
             if installNVDA {
                 Toggle("NVDA uses its laptop keyboard layout", isOn: $nvdaLaptopLayout)
                     .accessibilityHint("Recommended on a Mac keyboard, which has no Insert key or number pad. NVDA's key is then Caps Lock.")
+                shownHint("Recommended on a Mac keyboard, which has no Insert key or number pad. NVDA's key is then Caps Lock.")
             }
             Toggle("Install JAWS for ARM (from Freedom Scientific)", isOn: $installJAWS)
                 .onChange(of: installJAWS) { on in if on, installNVDA { installNVDA = false } }
                 .accessibilityHint("A 1.5 gigabyte download. Without a license, JAWS runs for 40 minutes at a time; activate it in Windows with your own license.")
+            shownHint("A 1.5 gigabyte download. Without a license, JAWS runs for 40 minutes at a time; activate it in Windows with your own license.")
         }
     }
 
@@ -595,11 +672,10 @@ struct SetupView: View {
     private var windowsSetupSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Windows Setup Answers")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text("Windows Setup won't ask these, so you reach your desktop sooner. Each one is filled in from your Mac; choose Let Windows ask to answer it in Windows instead.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(TextSize.font(.callout))
                 .fixedSize(horizontal: false, vertical: true)
 
             Picker("Region", selection: $windowsLocale) {
@@ -609,6 +685,7 @@ struct SetupView: View {
                 }
             }
             .accessibilityHint("Opens the list of regions. Windows uses it for its language, dates and money.")
+            shownHint("Windows uses the region for its language, dates and money.")
             Picker("Keyboard", selection: $windowsKeyboard) {
                 Text("Let Windows ask").tag(String?.none)
                 ForEach(WindowsRegion.windowsKeyboards, id: \.id) { keyboard in
@@ -616,6 +693,7 @@ struct SetupView: View {
                 }
             }
             .accessibilityHint("The keyboard layout Windows uses. Your password types with it.")
+            shownHint("The keyboard layout Windows uses. Your password types with it.")
             Picker("Time zone", selection: $windowsTimeZone) {
                 Text("Let Windows set it").tag(String?.none)
                 ForEach(WindowsSetupAnswers.allWindowsTimeZones, id: \.self) { zone in
@@ -632,6 +710,7 @@ struct SetupView: View {
                 .textFieldStyle(.roundedBorder)
                 .accessibilityLabel("Computer name")
                 .accessibilityHint("Type the name Windows gives this PC: up to 15 letters, digits and hyphens. Leave it empty for \(suggestedComputerName).")
+            shownHint("Up to 15 letters, digits and hyphens. Leave it empty for \(suggestedComputerName).")
 
             // The shown words, hidden from VoiceOver (2026-10-26,
             // accessibility audit): the radio group just after has the
@@ -655,23 +734,38 @@ struct SetupView: View {
             .choicePopUp("Opens the account choices. Choose how you'll sign in to Windows.")
 
             if windowsLocalAccount {
+                // 2026-12-09, WCAG audit F6 (2.5.3): each field's name for
+                // VoiceOver starts with the words shown for it ("User name
+                // for Windows", not "Windows user name"), so Voice Control
+                // finds it by what is on the screen. F14 (1.3.5): what the
+                // name field is for, for the system; the user name and the
+                // passwords have no content type, so that macOS never offers
+                // a saved sign-in here (2026-12-09, review of the WCAG
+                // fixes: see passwordField). F4: its rule shown under it.
+                shownName("Your name")
                 TextField("Your name", text: $windowsDisplayName)
                     .textFieldStyle(.roundedBorder)
+                    .personNameContentType()
                     .accessibilityLabel("Your name in Windows")
+                shownName("User name")
                 TextField("User name", text: $windowsUserName)
                     .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Windows user name")
+                    .accessibilityLabel("User name for Windows")
                     .accessibilityHint("Up to 20 characters")
-                SecureField("Password", text: $windowsPassword)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Windows password")
-                    .accessibilityHint("Leave it empty to sign in with no password. Until Windows is installed, Guest House keeps it in this machine's private folder, encoded but not encrypted.")
-                SecureField("Confirm password", text: $windowsPasswordConfirm)
-                    .textFieldStyle(.roundedBorder)
-                    .accessibilityLabel("Confirm Windows password")
+                shownHint("Up to 20 characters.")
+                shownName("Password")
+                passwordField("Password", text: $windowsPassword, shown: showWindowsPassword,
+                              label: "Password for Windows",
+                              hint: "Leave it empty to sign in with no password. Until Windows is installed, Guest House keeps it in this machine's private folder, encoded but not encrypted.")
+                shownHint("Leave it empty to sign in with no password. Until Windows is installed, Guest House keeps it in this machine's private folder, encoded but not encrypted.")
+                shownName("Confirm password")
+                passwordField("Confirm password", text: $windowsPasswordConfirm, shown: showWindowsPassword,
+                              label: "Confirm password for Windows",
+                              hint: "Type the same password again.")
+                Toggle("Show the password", isOn: $showWindowsPassword)
+                    .accessibilityHint("Shows what you typed in the two password fields, so you can check it. Anyone who can see your screen can read it then.")
                 Text("Windows signs in by itself the first time, so NVDA can install and start. You can sign in to a Microsoft account later in Settings.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(TextSize.font(.callout))
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -721,47 +815,58 @@ struct SetupView: View {
     private var ubuntuAccountSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("\(linuxName) Account")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
             Text("\(linuxName) installs with no questions, so it needs your account now. Orca, the screen reader, will be on when \(linuxName) starts.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(TextSize.font(.callout))
+                .fixedSize(horizontal: false, vertical: true)
 
+            // 2026-12-09, WCAG audit F4, F6 and F14, as for Windows' account.
+            shownName("Your name")
             TextField("Your name", text: $ubuntuRealName)
                 .textFieldStyle(.roundedBorder)
+                .personNameContentType()
                 .accessibilityLabel("Your name")
                 .accessibilityHint("Shown at the \(linuxName) login screen")
+            shownHint("Shown at the \(linuxName) login screen.")
 
+            shownName("User name")
             TextField("User name", text: $ubuntuUserName)
                 .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("\(linuxName) user name")
+                .accessibilityLabel("User name for \(linuxName)")
                 .accessibilityHint("Lower-case letters, digits, hyphens and underscores, starting with a letter")
+            shownHint("Lower-case letters, digits, hyphens and underscores, starting with a letter.")
 
             // The keyboard Ubuntu gets (2026-10-25): the password must type
             // the same in Ubuntu as it does here, so this is said up front.
             Text(ubuntuKeyboardNote)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(TextSize.font(.callout))
+                .fixedSize(horizontal: false, vertical: true)
 
-            SecureField("Password", text: $ubuntuPassword)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("\(linuxName) password")
-                .accessibilityHint("Used to sign in and to make changes to \(linuxName). Guest House keeps only a scrambled form of it, until \(linuxName) is installed.")
+            shownName("Password")
+            passwordField("Password", text: $ubuntuPassword, shown: showLinuxPassword,
+                          label: "Password for \(linuxName)",
+                          hint: "Used to sign in and to make changes to \(linuxName). Guest House keeps only a scrambled form of it, until \(linuxName) is installed.")
+            shownHint("Used to sign in and to make changes to \(linuxName). Guest House keeps only a scrambled form of it, until \(linuxName) is installed.")
 
-            SecureField("Confirm password", text: $ubuntuPasswordConfirm)
-                .textFieldStyle(.roundedBorder)
-                .accessibilityLabel("Confirm \(linuxName) password")
+            shownName("Confirm password")
+            passwordField("Confirm password", text: $ubuntuPasswordConfirm, shown: showLinuxPassword,
+                          label: "Confirm password for \(linuxName)",
+                          hint: "Type the same password again.")
+            Toggle("Show the password", isOn: $showLinuxPassword)
+                .accessibilityHint("Shows what you typed in the two password fields, so you can check it. Anyone who can see your screen can read it then.")
 
             // Said up front (2026-11-09, third audit of the day #30): the
             // AutoYaST profile gives root this password, and nothing had said so.
             if linuxGuestOS == .opensuse {
                 Text("On openSUSE, the administrator account, root, gets this same password.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .font(TextSize.font(.callout))
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             Toggle("Sign in automatically", isOn: $ubuntuSignInAutomatically)
                 .accessibilityHint("When on, \(linuxName) starts straight to the desktop with no password prompt")
+            shownHint("When on, \(linuxName) starts straight to the desktop with no password prompt.")
         }
     }
 
@@ -798,7 +903,11 @@ struct SetupView: View {
             case .notUbuntu:
                 installerKind = .windows
                 // Said, as a Linux installer is (2026-10-28, fourth audit).
-                Announcer.shared.announce("\(url.lastPathComponent) selected, a Windows installer. Choose the Windows edition, screen readers and setup answers below.", tone: .info)
+                // 2026-12-09, WCAG audit, words 9 and 13: the file's name
+                // stays on the screen and out of the speech, which read
+                // "Win11_25H2_English_Arm64.iso" letter by letter; and no
+                // "below", which says where and not what.
+                Announcer.shared.announce("A Windows installer is selected. Next: choose the Windows edition, the screen readers and the setup answers.", tone: .info)
             case .unreadable(let reason):
                 installerKind = .unreadable(reason)
                 reportFailure(reason)
@@ -810,7 +919,7 @@ struct SetupView: View {
                 }
                 installerKind = .ubuntu(info)
                 Announcer.shared.announce(
-                    "\(info.spokenName) installer selected. Fill in the \(linuxName) account below.",
+                    "\(info.spokenName) installer selected. Next: fill in the \(linuxName) account.",
                     tone: .info
                 )
             }
@@ -1004,8 +1113,11 @@ struct SetupView: View {
             vmStore.save(config)
             isCreating = false
             // Said, as failures are (2026-10-26, code audit).
-            Announcer.shared.announce("\(config.name) is ready. Choose Start on the dashboard to install \(config.guestOS.displayName).", tone: .success)
+            Announcer.shared.announce("\(config.name) is ready. Choose Start in the Virtual Machines list to install \(config.guestOS.displayName).", tone: .success)
             dismiss()
         }
     }
 }
+
+// What a name field is for (2026-12-09, WCAG audit F14, 1.3.5):
+// personNameContentType() is in AVM/FieldHelp.swift, shared with macOS setup.

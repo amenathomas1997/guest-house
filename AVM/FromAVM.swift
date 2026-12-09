@@ -37,6 +37,9 @@ enum FromAVM {
     private nonisolated(unsafe) static var carriedNow = false
     /// For the log, which can't be written before the folder has moved.
     private nonisolated(unsafe) static var notes: [String] = []
+    /// True when AVM's folder is there and the move itself failed, so the
+    /// next launch tries again (2026-12-09, tenth audit #5.3).
+    private nonisolated(unsafe) static var moveFailed = false
 
     /// Only Guest House proper: not a test's copy (its identifier ends
     /// .test or .audit), not a run with arguments or a test's own folder.
@@ -98,8 +101,16 @@ enum FromAVM {
         copySettings(defaults)
         let moved = moveSupportFolder(from: old, to: new, fm)
         renameWindowsAppsFolders(fm)
-        defaults.set(ISO8601DateFormatter().string(from: Date()), forKey: doneKey)
         carriedNow = true
+        // 2026-12-09, tenth audit #5.3: not marked done when the move
+        // failed. It was said once, with no next step, and never tried
+        // again, with the machines still in AVM's folder. Now each launch
+        // tries until it works, and says so.
+        if moveFailed {
+            notes.append("not marked done; the next launch tries again")
+            return
+        }
+        defaults.set(ISO8601DateFormatter().string(from: Date()), forKey: doneKey)
         if moved {
             toSay = "AVM is now called Guest House. Your machines and settings came across. macOS will ask again for the permissions AVM had, and for the USB helper in Login Items."
         }
@@ -170,7 +181,8 @@ enum FromAVM {
                 notes.append("moved \(old.path) to \(new.path)")
             } catch {
                 notes.append("couldn't move \(old.path): \(error.localizedDescription)")
-                toSay = "Guest House couldn't bring your machines across from AVM: \(error.localizedDescription) They are still in AVM's folder, untouched."
+                toSay = "Guest House couldn't bring your machines across from AVM: \(error.localizedDescription) They are still in AVM's folder, untouched. Guest House tries again each time it opens."
+                moveFailed = true
                 return false
             }
         } else if !fm.fileExists(atPath: new.appendingPathComponent("configurations.json").path) {
@@ -185,6 +197,12 @@ enum FromAVM {
             notes.append("moved what was in \(old.path) into \(new.path); \(left) item(s) stayed behind")
         } else {
             notes.append("\(new.path) already has a machine list; \(old.path) left as it is")
+            // 2026-12-09, tenth audit #5.3: said. It was silent, and reachable
+            // from Guest House's own advice: opened once with AVM still open,
+            // one machine made or imported, and the next launch came here
+            // with every earlier machine left behind. Said once: the two
+            // lists can't be joined by a later launch either.
+            toSay = "Guest House didn't bring your machines across from AVM, because it already has a list of machines of its own. AVM's machines are untouched, in AVM's folder: in your Library folder, in Application Support, the folder \(old.lastPathComponent). Next: if you still have the AVM app, open it, export each machine with Export Virtual Machine in the Virtual Machine menu, then bring each one in here with Import Virtual Machine."
             return false
         }
         repoint(in: new, from: old, fm)

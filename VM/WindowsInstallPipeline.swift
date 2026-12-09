@@ -345,18 +345,32 @@ nonisolated enum PipelineError: LocalizedError {
         switch self {
         case .notImplemented(let stage):
             return "\(stage.label) is not implemented yet."
-        case .toolNotFound(let name):
-            return "A required tool (\(name)) is missing from the app. This is a build problem, not something you did."
+        // 2026-12-09, WCAG audit W4 (3.3.1): said and shown without the
+        // tool's own words and file names (ToolWords, UbuntuInstallPipeline.swift);
+        // `toolWords` below has them for the log.
+        case .toolNotFound:
+            return "Part of Guest House is missing, a tool it builds installers with. This is a fault in this copy of Guest House, not something you did."
         case .stageFailed(let stage, let reason):
-            return "\(stage.label) failed. \(reason)"
+            return "\(stage.label) failed. \(ToolWords.plain(reason))"
         case .postconditionFailed(let stage, let reason):
-            return "\(stage.label) did not produce the expected result. \(reason)"
+            return "\(stage.label) didn't work. \(ToolWords.plain(reason))"
         case .validationHardStop(let reason):
             return reason
         case .isoMountFailed(let reason):
-            return "Guest House couldn't open the Windows ISO. \(reason)"
+            return "Guest House couldn't open the Windows installer file. \(ToolWords.plain(reason))"
         case .userCancelled:
             return "Install media preparation was cancelled."
+        }
+    }
+
+    /// What the description leaves out, for the log: a missing tool's file
+    /// name, or the words of the tool that failed.
+    var toolWords: String? {
+        switch self {
+        case .toolNotFound(let name): return "missing from Resources: \(name)"
+        case .stageFailed(_, let reason), .postconditionFailed(_, let reason), .isoMountFailed(let reason):
+            return ToolWords.detail(reason)
+        default: return nil
         }
     }
 }
@@ -671,7 +685,7 @@ nonisolated final class WindowsInstallPipeline {
             _ = await runTool(hdiutil, ["detach", device, "-force"], cancellable: false)
             pipelineLog("mountISO: no volume mounted; detached \(device)")
         }
-        throw PipelineError.isoMountFailed(reason: "It mounted but exposed no readable volume.")
+        throw PipelineError.isoMountFailed(reason: "It opened, but nothing in it could be read.")
     }
 
     /// Detach a previously mounted ISO. Best-effort; tried again a few times
@@ -1243,7 +1257,7 @@ nonisolated final class WindowsInstallPipeline {
             guard fm.fileExists(atPath: srcDir.path) else {
                 throw PipelineError.stageFailed(
                     stage: .dropVirtioDrivers,
-                    reason: "The bundled \(entry.driver) driver is missing from the app. This is a build problem, not something you did."
+                    reason: "The bundled \(entry.driver) driver is missing from the app. This is a fault in this copy of Guest House, not something you did."
                 )
             }
 
@@ -1286,7 +1300,7 @@ nonisolated final class WindowsInstallPipeline {
             try fm.createDirectory(at: extraDir, withIntermediateDirectories: true)
             let webdavd = try resourceDirURL(named: "vdagent").appendingPathComponent("spice-webdavd-x64-2.4.msi")
             guard fm.fileExists(atPath: webdavd.path) else {
-                throw PipelineError.stageFailed(stage: .dropVirtioDrivers, reason: "The bundled shared-folder service is missing from the app. This is a build problem, not something you did.")
+                throw PipelineError.stageFailed(stage: .dropVirtioDrivers, reason: "The bundled shared-folder service is missing from the app. This is a fault in this copy of Guest House, not something you did.")
             }
             try fm.copyItem(at: webdavd, to: extraDir.appendingPathComponent("WEBDAVD.MSI"))
             // The QEMU guest agent (2026-10-26), x64 as well: sets the clock
@@ -1386,7 +1400,7 @@ nonisolated final class WindowsInstallPipeline {
         guard let resolved = resolvedEdition else {
             throw PipelineError.stageFailed(
                 stage: .buildAnswerImage,
-                reason: "The edition to install was never resolved. This is a build problem, not something you did."
+                reason: "The edition to install was never resolved. This is a fault in this copy of Guest House, not something you did."
             )
         }
 
@@ -1397,7 +1411,7 @@ nonisolated final class WindowsInstallPipeline {
         if let names = discEditionNames, !names.isEmpty, !names.contains(discImageName ?? resolved.name) {
             throw PipelineError.stageFailed(
                 stage: .buildAnswerImage,
-                reason: "The edition \(resolved.name) is not on this ISO, and the earlier check that should have caught this didn't run. This is a build problem, not something you did."
+                reason: "The edition \(resolved.name) is not on this ISO, and the earlier check that should have caught this didn't run. This is a fault in this copy of Guest House, not something you did."
             )
         }
 
@@ -1423,7 +1437,7 @@ nonisolated final class WindowsInstallPipeline {
             guard template.contains(token) else {
                 throw PipelineError.stageFailed(
                     stage: .buildAnswerImage,
-                    reason: "The answer-file template is missing its \(token) placeholder. This is a build problem, not something you did."
+                    reason: "The answer-file template is missing its \(token) placeholder. This is a fault in this copy of Guest House, not something you did."
                 )
             }
         }
@@ -1447,7 +1461,7 @@ nonisolated final class WindowsInstallPipeline {
         guard !unfilled.contains(where: { filled.contains($0) }), XMLParser(data: Data(filled.utf8)).parse() else {
             throw PipelineError.stageFailed(
                 stage: .buildAnswerImage,
-                reason: "Guest House couldn't write a valid answer file from the setup answers. This is a build problem, not something you did."
+                reason: "Guest House couldn't write a valid answer file from the setup answers. This is a fault in this copy of Guest House, not something you did."
             )
         }
 
@@ -1514,7 +1528,7 @@ nonisolated final class WindowsInstallPipeline {
             guard FileManager.default.fileExists(atPath: srcFile.path) else {
                 throw PipelineError.stageFailed(
                     stage: .buildAnswerImage,
-                    reason: "The bundled \(item.sourceName) payload file is missing from the app. This is a build problem, not something you did."
+                    reason: "The bundled \(item.sourceName) payload file is missing from the app. This is a fault in this copy of Guest House, not something you did."
                 )
             }
             let payloadCopy = await runTool(mcopy, [
@@ -1643,7 +1657,7 @@ nonisolated final class WindowsInstallPipeline {
             do {
                 try FileManager.default.copyItem(at: treeEFI, to: efibootURL)
             } catch {
-                throw PipelineError.stageFailed(stage: .rebuildISO, reason: "Couldn't take the installer's boot image. \(error.localizedDescription)")
+                throw PipelineError.stageFailed(stage: .rebuildISO, reason: "Couldn't take the installer's boot image. (\(error.localizedDescription))")
             }
             pipelineLog("stageRebuildISO: efiboot.img from the tree's efisys.bin — \(treeEFISize) bytes (the boot record said Ldsiz \(elTorito.ldsiz))")
         } else {

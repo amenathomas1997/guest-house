@@ -7,17 +7,20 @@
 # DMG, the update zip and its feed entry, and checks what a new user and an
 # updating user get:
 #   1. the DMG and the app in it: signed, notarized, stapled, accepted by
-#      Gatekeeper as a download would be;
+#      Gatekeeper as a download would be; and QEMU, qemu-img, swtpm and the
+#      install tools from it each start and say their version;
 #   2. the version in the app, the zip and the feed entry agree, and is
 #      newer than the last release's;
 #   3. the update: the zip's size is the feed entry's, its Ed25519 signature
 #      is valid for the key in the app (SUPublicEDKey), and that key is the
-#      last release's, so installed copies accept it;
+#      last release's, so installed copies accept it; the app inside the zip
+#      has a whole signature and its notarization ticket;
 #   4. with --machines, a few real tests with the app from the DMG itself
 #      (save and resume, send file, the control socket, disk info), which
 #      need Guest House quit: the suite would otherwise run a re-signed copy.
 # Nothing is published or installed. The app is copied out of the DMG to
-# a temporary folder and removed afterwards.
+# a temporary folder and removed afterwards. Guest House itself is never
+# started from it without --machines: a second one disturbs the one open.
 #
 #   Tools/test-release.sh [--dmg PATH] [--machines] [--out FOLDER]
 
@@ -84,6 +87,26 @@ for helper in "$APP"/Contents/MacOS/AVMUSBHelper "$APP"/Contents/Resources/qemu-
     check "$(basename "$helper") is signed" $? "$out"
 done
 
+# 2026-12-09, tenth audit #6.4: each bundled program is started once from
+# this copy of the release, asked only for its version. That loads its
+# libraries under the release's own signature, hardened runtime and library
+# validation, which differ from the Debug build every other test runs.
+# Nothing from a release was ever run before it was public, so a library
+# missing from Resources, or one the release's signature refuses, passed.
+# These print a line and end; none opens a machine, a window or a device.
+echo
+echo "== Its programs start"
+for tool in "qemu-system-aarch64 --version" "qemu-img --version" "swtpm --version" \
+            "xorriso -version" "wimlib-imagex --version" "mtools --version"; do
+    name="${tool%% *}"; flag="${tool#* }"
+    if [ ! -x "$APP/Contents/Resources/$name" ]; then
+        check "$name is there" 1
+        continue
+    fi
+    out="$(cd "$WORK" && "$APP/Contents/Resources/$name" "$flag" 2>&1 < /dev/null)"
+    check "$name starts and says its version" $? "$(echo "$out" | tail -3 | tr '\n' ' ')"
+done
+
 echo
 echo "== The update"
 if [ -f "$ZIP" ] && [ -f "$ITEM" ]; then
@@ -93,13 +116,26 @@ if [ -f "$ZIP" ] && [ -f "$ITEM" ]; then
     signature="$(sed -n 's:.*sparkle\:edSignature="\([^"]*\)".*:\1:p' "$ITEM")"
     [ "$item_short" = "$SHORT" ] && [ "$item_build" = "$BUILD" ]; check "the feed entry is $SHORT ($BUILD), as the app" $? "it says $item_short ($item_build)"
     [ "$length" = "$(stat -f %z "$ZIP")" ]; check "the zip's size is the feed entry's" $?
-    unzip -qq -o "$ZIP" -d "$WORK/zip"
+    # Unpacked with ditto, as Sparkle unpacks it (2026-12-09, tenth audit #6.4).
+    mkdir -p "$WORK/zip"
+    ditto -x -k "$ZIP" "$WORK/zip" 2>/dev/null; check "the zip unpacks" $?
     # fork-only
     # Under the file name from before the rename, so copies from then take it (build-installer.sh).
     [ -d "$WORK/zip/AVM.app" ]; check "the zip's app has the file name copies from before the rename look for" $?
     mv "$WORK/zip/AVM.app" "$WORK/zip/Guest House.app" 2>/dev/null
     # /fork-only
     [ "$(plist CFBundleVersion "$WORK/zip/Guest House.app/Contents/Info.plist")" = "$BUILD" ]; check "the zip holds the same build" $?
+    # 2026-12-09, tenth audit #6.4: the zip is what every installed copy
+    # receives, and only its size, its update signature and its build number
+    # were checked: not that the app in it still has a whole code signature
+    # and its notarization ticket. build-installer.sh checks the copy it
+    # zips, not what comes out of the zip.
+    out="$(codesign --verify --deep --strict "$WORK/zip/Guest House.app" 2>&1)"
+    check "the zip's app has a whole signature" $? "$out"
+    out="$(spctl -a -t exec -vv "$WORK/zip/Guest House.app" 2>&1)"
+    echo "$out" | grep -q "source=Notarized Developer ID"; check "Gatekeeper accepts the zip's app as notarized" $? "$(echo "$out" | tail -2 | tr '\n' ' ')"
+    out="$(xcrun stapler validate "$WORK/zip/Guest House.app" 2>&1)"
+    check "the zip's app has its ticket stapled" $? "$(echo "$out" | tail -1)"
     KEY="$(plist SUPublicEDKey "$APP/Contents/Info.plist" | tr -d '[:space:]')"
     cat > "$WORK/verify.swift" <<'EOF'
 import CryptoKit
@@ -118,6 +154,11 @@ EOF
         [ -n "$last_key" ] && [ "$last_key" = "$KEY" ]; check "the update key is $last_tag's, so installed copies accept it" $?
         last_build="$(git -C "$REPO_ROOT" show "$last_tag:AVM.xcodeproj/project.pbxproj" 2>/dev/null | sed -n 's/.*CURRENT_PROJECT_VERSION = \([0-9]*\);.*/\1/p' | head -1)"
         [ -n "$last_build" ] && [ "$BUILD" -gt "$last_build" ]; check "build $BUILD is newer than $last_tag's ($last_build)" $?
+    else
+        # Said, not skipped (2026-12-09; the audit of 2026-11-05, #31): with
+        # no earlier tag in this checkout the two checks above never ran,
+        # and nothing told you.
+        check "an earlier release's tag is here, to compare the update key and the build number with" 1 "none found. Next: git fetch --tags, then run this again"
     fi
 else
     check "the update zip and feed entry are beside the DMG" 1

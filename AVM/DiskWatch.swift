@@ -51,6 +51,30 @@ nonisolated enum DiskWatch {
         let used: Int64
         let total: Int64
         var fraction: Double { total > 0 ? Double(used) / Double(total) : 0 }
+        /// 2026-12-09, tenth audit #1.1: figures a real drive can have, and
+        /// a name drives(fromFsinfo:) can give, as the dashboard shows and
+        /// says both. What is read back from disk-usage.json is kept only
+        /// if it passes (DiskUsage): a file from before the check may hold
+        /// a guest's figure that ends the app.
+        var isPlausible: Bool {
+            DiskWatch.plausible(used: used, total: total)
+                && (name == "/" || name == DiskWatch.linuxSecondDrive || (name.count <= 3 && name.hasSuffix(":")))
+        }
+    }
+
+    /// The most a drive may claim to hold: 2 to the 60th bytes, thousands
+    /// of times any disk Guest House makes, and far from where Int64 sums
+    /// overflow.
+    static let largestDrive: Int64 = 1 << 60
+
+    /// 2026-12-09, tenth audit #1.1: the guest agent's figures were taken
+    /// with one check, total over a gigabyte. A guest answering with
+    /// used-bytes of Int64.max made the dashboard's rounding overflow, which
+    /// ends the app, and the figure was already in disk-usage.json, so it
+    /// ended at every launch after. Used can't be negative or more than the
+    /// total, and the total can't be past largestDrive.
+    static func plausible(used: Int64, total: Int64) -> Bool {
+        used >= 0 && used <= total && total > 0 && total < largestDrive
     }
 
     /// The drives worth watching: Windows' lettered drives and Linux's
@@ -61,7 +85,7 @@ nonisolated enum DiskWatch {
             guard let mount = fs["mountpoint"] as? String,
                   let total = (fs["total-bytes"] as? NSNumber)?.int64Value,
                   let used = (fs["used-bytes"] as? NSNumber)?.int64Value,
-                  total > gigabyte else { return nil }
+                  total > gigabyte, plausible(used: used, total: total) else { return nil }
             let type = (fs["type"] as? String ?? "").lowercased()
             if ["cdfs", "udf", "iso9660", "tmpfs", "squashfs", "vfat"].contains(type) { return nil }
             if mount == "/" { return Drive(name: "/", used: used, total: total) }
@@ -111,7 +135,13 @@ nonisolated enum DiskWatch {
     /// shows what its disk takes on the Mac, which holds restore points too and
     /// doesn't shrink when files are deleted, so it isn't called used.
     static func tableCell(drives: [Drive], sizeGB: Int, secondDriveGB: Int?, running: Bool, onMacBytes: Int64? = nil) -> (shown: String, spoken: String) {
-        func gb(_ bytes: Int64) -> Int64 { (bytes + gigabyte / 2) / gigabyte }
+        // To the nearest gigabyte, with no sum that can overflow
+        // (2026-12-09, tenth audit #1.1): (bytes + half a gigabyte) ended
+        // the app for a figure near Int64.max. Never below zero.
+        func gb(_ bytes: Int64) -> Int64 {
+            let bytes = max(0, bytes)
+            return bytes / gigabyte + (bytes % gigabyte >= gigabyte / 2 ? 1 : 0)
+        }
         func second(_ drive: Drive) -> String { drive.name == linuxSecondDrive ? "second drive" : drive.name }
         var shown: [String] = []
         var spoken: [String] = []
@@ -167,10 +197,16 @@ nonisolated enum DiskWatch {
     /// audit #21): a new stick passed through to Windows is RAW too, and one
     /// of the right size would have been formatted.
     static func formatWindowsDriveScript(sizeGB: Int) -> String {
-        """
+        // 2026-12-09, tenth audit #1.15: a size from a hand-made package
+        // or an edited list overflowed this product, which ends the app at
+        // every Start. A size that can't be is one no disk has, so the
+        // script finds none and answers "nodisk".
+        let product = Int64(sizeGB).multipliedReportingOverflow(by: gigabyte)
+        let sizeBytes = product.overflow || sizeGB < 1 ? Int64.max : product.partialValue
+        return """
         $ErrorActionPreference = 'Stop'
         $disks = @(Get-Disk | Where-Object { $_.SerialNumber -eq 'avmdisk1' -and -not $_.IsBoot -and -not $_.IsSystem })
-        if ($disks.Count -eq 0) { $size = \(Int64(sizeGB) * gigabyte); $disks = @(Get-Disk | Where-Object { $_.Size -eq $size -and $_.BusType -ne 'USB' -and -not $_.IsBoot -and -not $_.IsSystem }) }
+        if ($disks.Count -eq 0) { $size = \(sizeBytes); $disks = @(Get-Disk | Where-Object { $_.Size -eq $size -and $_.BusType -ne 'USB' -and -not $_.IsBoot -and -not $_.IsSystem }) }
         $empty = @($disks | Where-Object { $_.PartitionStyle -eq 'RAW' })
         if ($empty.Count -ne 1) { if ($disks.Count -ge 1) { 'already' } else { 'nodisk' }; exit }
         $disk = $empty[0]
@@ -245,6 +281,28 @@ nonisolated enum DiskWatch {
         let end = try handle.seekToEnd()
         try handle.seek(toOffset: end > UInt64(bytes) ? end - UInt64(bytes) : 0)
         return try handle.read(upToCount: bytes) ?? Data()
+    }
+
+    /// 2026-12-09, tenth audit #1.16: what follows the bar in a script's
+    /// answer is the guest's text, and it was said whole inside "drive C is
+    /// now … gigabytes" and "is ready, as drive …", in Guest House's own
+    /// voice with the success tone. Only what the scripts themselves can
+    /// print passes: a size of one to five digits, one drive letter, or
+    /// the Linux folder. Anything else is nil, and the sentence goes
+    /// without it.
+    static func size(fromDetail detail: String) -> String? {
+        let digits = detail.unicodeScalars
+        guard (1...5).contains(digits.count), digits.allSatisfy({ $0.value >= 48 && $0.value <= 57 }) else { return nil }
+        return detail
+    }
+    static func driveLetter(fromDetail detail: String) -> String? {
+        let scalars = detail.unicodeScalars
+        guard scalars.count == 1, let scalar = scalars.first,
+              (65...90).contains(scalar.value) || (97...122).contains(scalar.value) else { return nil }
+        return detail.uppercased()
+    }
+    static func linuxFolder(fromDetail detail: String) -> String? {
+        detail == linuxSecondDrive ? detail : nil
     }
 
     /// A script's last line that says something, split at the bar.

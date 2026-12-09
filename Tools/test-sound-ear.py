@@ -10,7 +10,7 @@
 # silent for reasons not found (2026-11-01), though the machine played.
 #
 #   test-sound-ear.py --app Guest House.app --vm FOLDER
-import argparse, base64, json, os, shutil, socket, struct, subprocess, sys, tempfile, time
+import argparse, base64, json, os, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--app", required=True)
@@ -37,18 +37,34 @@ def check(what, passed):
     global failed
     print(f"   {'yes' if passed else 'NO '}  {what}", flush=True)
     failed = failed or not passed
-def finish():
+def stop_qemu():
     qemu.terminate()
     try: qemu.wait(20)
     except subprocess.TimeoutExpired: qemu.kill()
     shutil.rmtree(run_dir, ignore_errors=True)
+def finish():
+    stop_qemu()
     print("FAILED" if failed else "PASSED", flush=True)
     sys.exit(1 if failed else 0)
+# 2026-12-09 (the audit of 2026-11-05, #30): any error ends as finish() does.
+# A failed connection to QEMU, or QEMU gone part way, ended in a traceback
+# with QEMU, which this test started, left running and holding the machine's
+# disk; the next test on that machine then failed too. The same when the
+# test is told to stop.
+def stopped_early(kind, error, trace=None):
+    print(f"   NO   the test ran to its end (it stopped on {kind.__name__}: {error})", flush=True)
+    stop_qemu()
+    print("FAILED", flush=True)
+    os._exit(1)
+sys.excepthook = stopped_early
+signal.signal(signal.SIGTERM, lambda number, frame: stopped_early(InterruptedError, "the test was told to stop"))
 
 for _ in range(100):
     try:
         qmp = socket.socket(socket.AF_UNIX); qmp.connect(f"{run_dir}/qmp.sock"); break
     except OSError: time.sleep(.1)
+else:
+    check("QEMU started and answers on its control socket", False); finish()
 qf = qmp.makefile("rw"); qf.readline()
 def command(name, **arguments):
     qf.write(json.dumps({"execute": name, "arguments": arguments} if arguments else {"execute": name}) + "\n"); qf.flush()

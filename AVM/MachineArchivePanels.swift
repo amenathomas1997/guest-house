@@ -34,7 +34,6 @@ final class MachineArchiveController: ObservableObject {
     @Published private(set) var busyMachineID: UUID?
     /// "exporting Work PC", for refusals and the quit question.
     @Published private(set) var activity: String?
-    var isWorking: Bool { activity != nil }
 
     /// Progress is spoken only for copies at least this big.
     private static let speakProgressFrom: UInt64 = 2_000_000_000
@@ -76,7 +75,7 @@ final class MachineArchiveController: ObservableObject {
         do {
             dir = try config.directoryURL()
         } catch {
-            refuse("Guest House can't find \(name)'s folder. Reason: \(error.localizedDescription)", log: "no folder for '\(name)'")
+            refuse("Guest House can't find \(name)'s folder. Reason: \(error.localizedDescription) Next: if it's on an external drive, connect the drive, then try again.", log: "no folder for '\(name)'")
             return
         }
         if let problem = MachineArchive.exportProblemNow(for: config, vmDirectory: dir) {
@@ -146,7 +145,7 @@ final class MachineArchiveController: ObservableObject {
             plan = try MachineArchive.exportPlan(vmDirectory: dir, isMac: isMac, includeRestorePoints: includeRestorePoints)
             manifest = try MachineArchive.manifestData(for: config, appVersion: Self.appVersion)
         } catch {
-            refuse("Guest House couldn't read \(name)'s files, so nothing was exported. Reason: \(error.localizedDescription)", log: "plan failed for '\(name)'")
+            refuse("Guest House couldn't read \(name)'s files, so nothing was exported. Reason: \(error.localizedDescription) Next: try again. If it fails again, choose Help, then Report a Problem.", log: "plan failed for '\(name)'")
             return
         }
         let needed = MachineFileCopier.bytesNeeded(plan, from: dir, to: parent)
@@ -207,7 +206,7 @@ final class MachineArchiveController: ObservableObject {
         do {
             dir = try config.directoryURL()
         } catch {
-            refuse("Guest House can't find \(name)'s folder. Reason: \(error.localizedDescription)", log: "no folder for '\(name)'")
+            refuse("Guest House can't find \(name)'s folder. Reason: \(error.localizedDescription) Next: if it's on an external drive, connect the drive, then try again.", log: "no folder for '\(name)'")
             return
         }
         if let problem = MachineArchive.exportProblemNow(for: config, vmDirectory: dir) {
@@ -222,7 +221,7 @@ final class MachineArchiveController: ObservableObject {
         }
         guard let resources = Bundle.main.resourceURL,
               fm.isExecutableFile(atPath: resources.appendingPathComponent("qemu-img").path) else {
-            refuse("A tool Guest House needs for this, qemu-img, is missing from this copy of Guest House. Nothing was exported. Next: install Guest House again.", log: "qemu-img missing")
+            refuse("A tool Guest House needs for this, the one that makes and checks disks, is missing from this copy of Guest House. Nothing was exported. Next: install Guest House again.", log: "qemu-img missing")
             return
         }
         let swtpm = resources.appendingPathComponent("swtpm")
@@ -274,7 +273,7 @@ final class MachineArchiveController: ObservableObject {
         do {
             settings = try UTMExport.settingsData(for: config, drives: drives, appVersion: Self.appVersion)
         } catch {
-            refuse("Guest House couldn't write \(name)'s settings for UTM, so nothing was exported. Reason: \(error.localizedDescription)", log: "settings failed for '\(name)'")
+            refuse("Guest House couldn't write \(name)'s settings for UTM, so nothing was exported. Reason: \(error.localizedDescription) Next: try again. If it fails again, choose Help, then Report a Problem.", log: "settings failed for '\(name)'")
             return
         }
         let wantsTPM = UTMExport.usesTPM(config)
@@ -330,61 +329,115 @@ final class MachineArchiveController: ObservableObject {
 
     // MARK: - Automatic backup (2026-11-01, MachineBackups.swift)
 
+    /// 2026-12-09, tenth audit #1.19: when "there isn't room" was last said
+    /// for each machine. Said once a day, as the missing folder is, not at
+    /// every hourly look.
+    private var toldNoRoom: [UUID: Date] = [:]
+
     /// One backup, with no questions; true when it's done. A machine that's
     /// busy, running or saved is left for a later look, saying nothing.
-    /// The machine a package holds, from its manifest; nil if it can't be read.
     func backUp(_ config: VMConfiguration, into folder: URL) async -> Bool {
         let name = config.name
+        let id = config.id
         guard activity == nil, !Self.isRunningNow(config), !QEMUSavedState.looksSavedOrWaiting(config),
               let dir = try? config.directoryURL(),
-              MachineArchive.exportProblemNow(for: config, vmDirectory: dir) == nil else { return false }
+              MachineArchive.diskWorkProblem(for: config) == nil,
+              MachineArchive.exportProblem(for: config, vmDirectory: dir) == nil else { return false }
         let ext = MachineArchive.packageExtension
         let base = config.backupBaseName
         let package = folder.appendingPathComponent(BackupSchedule.name(base: base, ext: ext, date: Date()), isDirectory: true)
         let dirPath = dir.standardizedFileURL.path
-        guard !FileManager.default.fileExists(atPath: package.path), !folder.standardizedFileURL.path.hasPrefix(dirPath + "/"), folder.standardizedFileURL.path != dirPath else { return false }
+        guard !folder.standardizedFileURL.path.hasPrefix(dirPath + "/"), folder.standardizedFileURL.path != dirPath else { return false }
         let place = MachineArchive.placeName(of: folder)
-        do {
-            let plan = try MachineArchive.exportPlan(vmDirectory: dir, isMac: config.guestOS == .macOS, includeRestorePoints: false)
-            let manifest = try MachineArchive.manifestData(for: config, appVersion: Self.appVersion)
-            let needed = MachineFileCopier.bytesNeeded(plan, from: dir, to: folder)
-            if let free = MachineFileCopier.availableBytes(at: folder), free < needed + Self.spareBytes {
-                Announcer.shared.announce("\(name) wasn't backed up: there isn't room on \(place). Next: free some space there. Its older backups are still there.", tone: .failure)
-                return false
+        let isMac = config.guestOS == .macOS
+        let spare = Self.spareBytes
+        // 2026-12-09, tenth audit #1.19: everything that reads the backup
+        // folder, walks the machine's files or waits for pgrep, off the
+        // main actor. With the folder on a sleeping disk or a slow share,
+        // each of these held up Guest House's speech once an hour.
+        let look = await Task.detached(priority: .utility) { () -> BackupLook in
+            if VMManager.hasOrphanedQEMU(id) { return .stillRunning }
+            if FileManager.default.fileExists(atPath: package.path) { return .alreadyThere }
+            do {
+                let plan = try MachineArchive.exportPlan(vmDirectory: dir, isMac: isMac, includeRestorePoints: false)
+                let needed = MachineFileCopier.bytesNeeded(plan, from: dir, to: folder)
+                if let free = MachineFileCopier.availableBytes(at: folder), free < needed + spare { return .noRoom }
+                return .ready(plan, needed)
+            } catch {
+                return .unreadable(error.localizedDescription)
             }
-            begin("backing up \(name)", id: config.id)
+        }.value
+        let plan: MachineFileCopier.Plan
+        let needed: UInt64
+        switch look {
+        case .stillRunning, .alreadyThere:
+            return false
+        case .noRoom:
+            AVMLog.write("Guest House: Backup — no room for '\(name)' on \(place)")
+            let now = Date()
+            if toldNoRoom[id].map({ now.timeIntervalSince($0) > 86_400 }) ?? true {
+                toldNoRoom[id] = now
+                Announcer.shared.announce("\(name) wasn't backed up: there isn't room on \(place). Next: free some space there. Its older backups are still there.", tone: .failure)
+            }
+            return false
+        case .unreadable(let reason):
+            AVMLog.write("Guest House: Backup — FAILED for '\(name)': \(reason)")
+            // 2026-12-09, WCAG audit W4 (3.3.3): a next step, here and where the copy fails.
+            Announcer.shared.announce("\(name) wasn't backed up. Reason: \(reason) Its older backups are still there. Next: check that the backup folder's drive is connected and has room. Guest House tries again within the hour.", tone: .failure)
+            return false
+        case .ready(let found, let bytes):
+            plan = found
+            needed = bytes
+        }
+        // The look took a while: started, or its disk taken up by other
+        // work, or another copy begun, meanwhile. Left for a later look.
+        guard activity == nil, !Self.isRunningNow(config), !QEMUSavedState.looksSavedOrWaiting(config),
+              MachineArchive.diskWorkProblem(for: config) == nil else { return false }
+        do {
+            let manifest = try MachineArchive.manifestData(for: config, appVersion: Self.appVersion)
+            begin("backing up \(name)", id: id)
             AVMLog.write("Guest House: Backup — '\(name)' to \(place), \(needed) bytes needed")
             let ticker = ProgressTicker(verb: "Backing up", name: name, speaks: false)
             let result = await Task.detached(priority: .utility) { () throws -> Void in
+                // 2026-12-09, tenth audit #1.4: a backup cut short (a quit, a
+                // crash, the drive pulled) left its hidden partial copy, up to
+                // the machine's full size, and nothing ever removed it: a
+                // backup's name carries the minute, so writePackage's own
+                // clearing never matched an earlier one.
+                for leftover in MachineArchive.removeBackupLeftovers(in: folder, base: base) {
+                    AVMLog.write("Guest House: Backup — removed \(leftover), left by a backup that was cut short")
+                }
                 try MachineArchive.writePackage(plan: plan, from: dir, to: package, manifest: manifest) { done, total in
                     ticker.report(done, of: total)
+                }
+                // Only now that the new one is whole.
+                let fm = FileManager.default
+                let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+                // Only this machine's, by the id inside, and to the Trash (2026-11-05
+                // audit): "Win:11" and "Win-11" have the same file names.
+                let mine = names.filter { MachineArchive.packageMachineID(folder.appendingPathComponent($0)) == id }
+                for old in BackupSchedule.oldOnes(in: mine, base: base, ext: ext) {
+                    AVMLog.write("Guest House: Backup — moving the older \(old) to the Trash")
+                    do {
+                        try fm.trashItem(at: folder.appendingPathComponent(old), resultingItemURL: nil)
+                    } catch {
+                        // No Trash on a share (2026-11-05, second audit): left, they
+                        // piled up one a day until "there isn't room". A newer backup
+                        // is whole, so this one goes outright.
+                        AVMLog.write("Guest House: Backup — \(old) couldn't go to the Trash (\(error.localizedDescription)); removing it")
+                        try? fm.removeItem(at: folder.appendingPathComponent(old))
+                    }
                 }
             }.result
             end()
             try result.get()
-            // Only now that the new one is whole.
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-            // Only this machine's, by the id inside, and to the Trash (2026-11-05
-            // audit): "Win:11" and "Win-11" have the same file names.
-            let mine = names.filter { MachineArchive.packageMachineID(folder.appendingPathComponent($0)) == config.id }
-            for old in BackupSchedule.oldOnes(in: mine, base: base, ext: ext) {
-                AVMLog.write("Guest House: Backup — moving the older \(old) to the Trash")
-                do {
-                    try FileManager.default.trashItem(at: folder.appendingPathComponent(old), resultingItemURL: nil)
-                } catch {
-                    // No Trash on a share (2026-11-05, second audit): left, they
-                    // piled up one a day until "there isn't room". A newer backup
-                    // is whole, so this one goes outright.
-                    AVMLog.write("Guest House: Backup — \(old) couldn't go to the Trash (\(error.localizedDescription)); removing it")
-                    try? FileManager.default.removeItem(at: folder.appendingPathComponent(old))
-                }
-            }
+            toldNoRoom[id] = nil
             AVMLog.write("Guest House: Backup — '\(name)' done")
             Announcer.shared.announce("\(name) is backed up to \(place).", tone: .info, routine: true)
             return true
         } catch {
             AVMLog.write("Guest House: Backup — FAILED for '\(name)': \(error.localizedDescription)")
-            Announcer.shared.announce("\(name) wasn't backed up. Reason: \(error.localizedDescription) Its older backups are still there.", tone: .failure)
+            Announcer.shared.announce("\(name) wasn't backed up. Reason: \(error.localizedDescription) Its older backups are still there. Next: check that the backup folder's drive is connected and has room. Guest House tries again within the hour.", tone: .failure)
             return false
         }
     }
@@ -411,7 +464,7 @@ final class MachineArchiveController: ObservableObject {
         do {
             dir = try config.directoryURL()
         } catch {
-            refuse("Guest House can't find \(name)'s folder. Reason: \(error.localizedDescription)", log: "no folder for '\(name)'")
+            refuse("Guest House can't find \(name)'s folder. Reason: \(error.localizedDescription) Next: if it's on an external drive, connect the drive, then try again.", log: "no folder for '\(name)'")
             return
         }
         if let problem = MachineArchive.exportProblemNow(for: config, vmDirectory: dir) {
@@ -464,12 +517,12 @@ final class MachineArchiveController: ObservableObject {
             }
             container = try VMConfiguration.defaultVMsContainer()
         } catch {
-            refuse("Guest House couldn't read \(name)'s files, so nothing was duplicated. Reason: \(error.localizedDescription)", log: "plan failed for '\(name)'")
+            refuse("Guest House couldn't read \(name)'s files, so nothing was duplicated. Reason: \(error.localizedDescription) Next: try again. If it fails again, choose Help, then Report a Problem.", log: "plan failed for '\(name)'")
             return
         }
         let needed = MachineFileCopier.bytesNeeded(plan, from: dir, to: container)
         if let free = MachineFileCopier.availableBytes(at: container), free < needed + Self.spareBytes {
-            refuse("There isn't room on your Mac for a copy of \(name). It needs \(MachineArchive.spokenSize(needed)), and \(MachineArchive.spokenSize(free)) is free. Nothing was duplicated.", log: "not enough space to duplicate '\(name)'")
+            refuse("There isn't room on your Mac for a copy of \(name). It needs \(MachineArchive.spokenSize(needed)), and \(MachineArchive.spokenSize(free)) is free. Nothing was duplicated. Next: free some space, then duplicate it again.", log: "not enough space to duplicate '\(name)'")
             return
         }
 
@@ -503,10 +556,21 @@ final class MachineArchiveController: ObservableObject {
                 // Remote Desktop isn't copied (2026-10-28, fifth audit: the
                 // copy has no keychain password and would claim the port).
                 let remote = config.remoteDesktopUser != nil ? " Remote Desktop is off in the copy; turn it on in its settings if you want it." : ""
-                Announcer.shared.announce("\(newName) is ready, a copy of \(name). It's in your list of virtual machines.\(remote)", tone: .success)
+                Announcer.shared.announce("\(newName) is ready, a copy of \(name). It's in the Virtual Machines list.\(remote)", tone: .success)
             case .failure(let error):
                 AVMLog.write("Guest House: Duplicate — FAILED for '\(name)': \(error.localizedDescription)")
-                Announcer.shared.announce("Duplicating \(name) failed. Nothing was added, and \(name) is untouched. Reason: \(error.localizedDescription)", tone: .failure)
+                // 2026-12-09, review of the tenth audit's fixes: the room was
+                // checked before the copy began, so "Next: free some space"
+                // after every failure sent the user to free space for a
+                // file macOS wouldn't let Guest House read, and doubled a
+                // next step the reason already had. Space is named only
+                // when the copy did run out of it.
+                let codes = [error as NSError, (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError].compactMap { $0 }
+                let full = codes.contains {
+                    ($0.domain == NSCocoaErrorDomain && $0.code == NSFileWriteOutOfSpaceError) || ($0.domain == NSPOSIXErrorDomain && $0.code == Int(ENOSPC))
+                }
+                let next = full ? "free some space, then duplicate it again." : "try again. If it fails again, choose Help, then Report a Problem."
+                Announcer.shared.announce("Duplicating \(name) failed. Nothing was added, and \(name) is untouched. Reason: \(reasonSentence(error, next: next))", tone: .failure)
             }
         }
     }
@@ -598,7 +662,7 @@ final class MachineArchiveController: ObservableObject {
                                                           existingNames: store.configurations.map(\.name))
         store.save(config)
         AVMLog.write("Guest House: Import — '\(config.name)' added to the list.")
-        var words = "\(config.name) is ready. It's in your list of virtual machines."
+        var words = "\(config.name) is ready. It's in the Virtual Machines list."
         let cleaned = MachineArchive.cleanName(original.name)
         if config.name != cleaned {
             words += " Guest House named it \(config.name), because \(cleaned) is already in your list."
@@ -621,8 +685,20 @@ final class MachineArchiveController: ObservableObject {
         if original.usbMode != nil { turnedOff.append("the USB plug-in rule") }
         if !(original.usbRememberedDevices ?? []).isEmpty { turnedOff.append("the remembered USB devices") }
         if original.displayID != nil { turnedOff.append("the chosen monitor") }
+        // 2026-12-09, tenth audit #1.14 and #2.2: what importedConfiguration
+        // now also leaves behind, said for the same reason.
+        if original.gpu3D == true { turnedOff.append("3D graphics") }
+        if original.backupEvery != nil { turnedOff.append("automatic backups") }
+        if original.noWindow == true { turnedOff.append("starting without a window") }
+        if original.soundOutputUID != nil { turnedOff.append("the chosen sound output") }
         if !turnedOff.isEmpty {
             words += " Guest House turned off \(MachineArchive.spokenList(turnedOff)), which came from the other Mac; turn on what you want in Settings."
+        }
+        if original.inCommandTab == false || original.windowsAppsInCommandTab == false {
+            words += " Its Command-Tab settings are back to the usual ones."
+        }
+        if original.isTemplate == true {
+            words += " It was a template on the other Mac; here it's an ordinary machine, until you make it a template in Settings."
         }
         // The same Mac to macOS (2026-10-26): its MachineIdentifier is kept,
         // so copies must not run together.
@@ -652,7 +728,11 @@ final class MachineArchiveController: ObservableObject {
     /// Running now, whatever the caller saw before its question.
     private static func isRunningNow(_ config: VMConfiguration) -> Bool {
         if config.guestOS == .macOS { return MacGuestRunner.shared.runningID == config.id }
-        return MachineSessions.shared.session(for: config.id).map { $0.vmState != .stopped } ?? false
+        // 2026-12-09, tenth audit #1.20: any session at all. One just made is
+        // still "stopped" while its Start waits for a force-stopped QEMU to
+        // go, up to five seconds, and a backup begun then copied a disk QEMU
+        // was about to open. A session that has ended is no longer here.
+        return MachineSessions.shared.session(for: config.id) != nil
     }
 
     private func refuse(_ words: String, log: String) {
@@ -663,6 +743,19 @@ final class MachineArchiveController: ObservableObject {
     private static var appVersion: String? {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
     }
+}
+
+/// What the backup's look off the main actor found (2026-12-09, tenth
+/// audit #1.19).
+nonisolated private enum BackupLook: Sendable {
+    /// A QEMU from before Guest House last closed still has the disk.
+    case stillRunning
+    /// A backup of this minute is already in the folder.
+    case alreadyThere
+    case noRoom
+    case unreadable(String)
+    /// The plan, and the bytes it needs in the backup folder.
+    case ready(MachineFileCopier.Plan, UInt64)
 }
 
 /// Speaks "Exporting Work PC, 30 percent." at each tenth, from the copy's
@@ -689,7 +782,7 @@ nonisolated private final class ProgressTicker: @unchecked Sendable {
             // Not over a machine's screen reader (audit of 2026-11-10 #39),
             // as other progress lines; the start and end are still said.
             guard !Announcer.isHoldingRoutineLines else { return }
-            Announcer.shared.announce(words, tone: .info)
+            Announcer.shared.announce(words, tone: .info, progress: true)
         }
     }
 }
@@ -698,6 +791,17 @@ extension MachineArchive {
     /// With what the logic alone can't see: one running from before Guest House
     /// closed has a disk that's changing (2026-11-01 audit).
     @MainActor static func exportProblemNow(for configuration: VMConfiguration, vmDirectory dir: URL) -> String? {
+        if let busy = diskWorkProblem(for: configuration) { return busy }
+        if VMManager.hasOrphanedQEMU(configuration.id) {
+            return orphanProblem(for: configuration)
+        }
+        return exportProblem(for: configuration, vmDirectory: dir)
+    }
+
+    /// Guest House's own work on a stopped machine's disk, which a copy
+    /// must not be taken in the middle of. Only what is in memory, so it
+    /// costs nothing to ask again.
+    @MainActor static func diskWorkProblem(for configuration: VMConfiguration) -> String? {
         // Nor one being put back or reinstalled (2026-11-10, audit of that
         // day #17): the hourly backup could copy a disk as it was rolled
         // back, call the copy whole, and tidy older good backups away.
@@ -707,9 +811,22 @@ extension MachineArchive {
         if WindowsReinstall.preparing.contains(configuration.id) {
             return "\(configuration.name) is being made ready to reinstall. Next: try again when that's done."
         }
-        if VMManager.hasOrphanedQEMU(configuration.id) {
-            return "\(configuration.name) is still running from before Guest House last closed. Next: start it, then shut it down."
+        // 2026-12-09, tenth audit #1.5: nor one whose disk is being repaired,
+        // made larger, or having a restore point saved or deleted (DiskBusy):
+        // the same scenario as #17, with a different writer.
+        // 2026-12-09, review of the tenth audit's fixes: what the work may
+        // be, and a way out. qemu-img has no time limit (ending a repair
+        // half way would be worse), so on a drive that dropped off under
+        // it the mark stays for as long as Guest House is open, and "try
+        // again when that's done" was all Delete, Export and Settings
+        // could say. The mark is in memory only: a new launch clears it.
+        if DiskBusy.contains(configuration.id) {
+            return "Guest House is working on \(configuration.name)'s disk: checking or repairing it, making it larger, or saving or deleting a restore point. Next: wait for that to finish, then try again. If it never does, quit Guest House and open it again."
         }
-        return exportProblem(for: configuration, vmDirectory: dir)
+        return nil
+    }
+
+    @MainActor static func orphanProblem(for configuration: VMConfiguration) -> String {
+        "\(configuration.name) is still running from before Guest House last closed. Next: start it, then shut it down."
     }
 }

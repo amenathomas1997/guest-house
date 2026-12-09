@@ -13,7 +13,9 @@
 # WHAT IT DOES, IN ORDER
 #   1. Checks: Apple Silicon, Xcode, the UTM sysroot (and its xorriso
 #      version), a Developer ID Application identity.
-#   2. Archives the Guest House scheme (Release), signed with that identity.
+#   2. Runs the unit tests (swift test), from a tree with nothing
+#      uncommitted, then archives the Guest House scheme (Release), signed
+#      with that identity.
 #   3. Re-signs everything the build phase staged from the sysroot. The
 #      Run Script phase signs QEMU, its libraries and the install tools
 #      ad hoc (or team-signs without a timestamp, for the USB helper's
@@ -50,6 +52,7 @@ IDENTITY="${AVM_SIGN_IDENTITY:-}"
 TEAM_ID="${AVM_TEAM_ID:-}"
 NOTARY_PROFILE="${AVM_NOTARY_PROFILE:-}"
 SKIP_NOTARIZE=0
+SKIP_TESTS=0
 SIGN_FOR_UPDATES=1
 SPEAK=1
 # Work happens outside the repository: a folder synced by iCloud Drive or
@@ -79,6 +82,8 @@ Options:
   --skip-notarize         Sign only. The DMG then opens only on this Mac.
   --no-update-signing     Don't sign the Sparkle zip or write the update feed
                           entry (a test build that won't be published).
+  --skip-tests            Don't run the unit tests first. The build is then
+                          untested, and says so; not for a release.
   --no-speech             Don't speak the result at the end.
 
 Work files (archive, logs) go to $AVM_BUILD_DIR, default
@@ -95,6 +100,7 @@ while [ $# -gt 0 ]; do
         --notary-profile) NOTARY_PROFILE="$2"; shift 2 ;;
         --skip-notarize)  SKIP_NOTARIZE=1; shift ;;
         --no-update-signing) SIGN_FOR_UPDATES=0; shift ;;
+        --skip-tests)     SKIP_TESTS=1; shift ;;
         --no-speech)      SPEAK=0; shift ;;
         -h|--help)        usage; exit 0 ;;
         *) echo "Unknown option: $1"; usage; exit 64 ;;
@@ -124,7 +130,8 @@ fail() {
 }
 
 speak() {
-    [ "$SPEAK" = "1" ] && command -v say >/dev/null 2>&1 && say "$1" || true
+    # A minute at most (2026-12-09): with the Mac's sound output not answering, say waited without end and the script with it.
+    [ "$SPEAK" = "1" ] && command -v say >/dev/null 2>&1 && perl -e 'alarm shift; exec @ARGV' 60 say "$1" || true
 }
 
 # A command that fails without going through fail() still gets named.
@@ -157,7 +164,12 @@ esac
 for need in bin/qemu-system-aarch64 bin/qemu-img bin/swtpm bin/xorriso bin/wimlib-imagex bin/mtools \
             lib lib/libswtpm_libtpms.0.dylib lib/libwim.15.dylib Frameworks \
             share/qemu/edk2-aarch64-code.fd share/qemu/edk2-arm-vars.fd share/qemu/vgabios-ramfb.bin share/qemu/efi-virtio.rom \
-            share/qemu/edk2-aarch64-secure-code.fd share/qemu/edk2-arm-secure-vars.fd share/qemu/edk2-licenses.txt; do
+            share/qemu/edk2-aarch64-secure-code.fd share/qemu/edk2-arm-secure-vars.fd share/qemu/edk2-licenses.txt \
+            libexec/virgl_render_server share/viogpu3d/viogpu3d.inf; do
+    # 2026-12-09, tenth audit #6.7: the last two are Windows 3D's render
+    # server and driver. The build phase stages them only "when the sysroot
+    # has them", so a release from a --no-windows-3d sysroot built fine and
+    # hid the 3D setting from everyone who had it on.
     [ -e "$SYSROOT/$need" ] || fail "The sysroot at $SYSROOT has no $need." \
         "Check that it is a complete sysroot; Tools/build-sysroot.sh builds one."
 done
@@ -176,11 +188,41 @@ UTM_COMMIT="$(sed -nE 's/^UTM_COMMIT="([0-9a-f]+)".*/\1/p' "$REPO_ROOT/Tools/bui
 # audit: the glob's order followed the shell's locale, and a good sysroot
 # was refused from Terminal).
 EXPECTED_PATCHES="$( (cd "$REPO_ROOT" && export LC_ALL=C && { echo "utm $UTM_COMMIT"; shasum -a 256 Tools/sysroot-patches/*.patch Tools/sysroot-patches/clones/*.patch; }) )"
+# 2026-12-09, tenth audit #6.8: a sysroot whose own checks haven't passed
+# has only the .unchecked record, and is refused with that said.
+if [ ! -f "$SYSROOT/.avm-sysroot-patches" ] && [ -f "$SYSROOT/.avm-sysroot-patches.unchecked" ]; then
+    fail "The sysroot was built, but its checks at the end of Tools/build-sysroot.sh did not pass, so it isn't recorded as built." \
+         "Run Tools/build-sysroot.sh --tools-only, which checks it again and lists what is missing or wrong."
+fi
 if [ ! -f "$SYSROOT/.avm-sysroot-patches" ] || [ "$(cat "$SYSROOT/.avm-sysroot-patches")" != "$EXPECTED_PATCHES" ]; then
     fail "The sysroot wasn't built from this checkout's QEMU and GStreamer patches." \
          "Run Tools/build-sysroot.sh (most of an hour). If QEMU was rebuilt by hand from exactly these patches, run Tools/build-sysroot.sh --mark-built instead."
 fi
 info "Sysroot built from this checkout's patches"
+
+# 2026-12-09, tenth audit #6.5: the notices the app ships name what is in it.
+# They had fallen behind: Windows 3D's parts and seven of the QEMU patches
+# were missing. Every patch here, and every package whose licence the sysroot
+# collected, has to be named in Resources/THIRD-PARTY-NOTICES.txt.
+NOTICES="$REPO_ROOT/Resources/THIRD-PARTY-NOTICES.txt"
+unnamed=0
+for p in "$REPO_ROOT"/Tools/sysroot-patches/*.patch "$REPO_ROOT"/Tools/sysroot-patches/clones/*.patch; do
+    what="$(basename "$p" .patch)"; what="${what#*+}"
+    if ! grep -q -F -- "$what" "$NOTICES"; then
+        echo "   Not named in THIRD-PARTY-NOTICES.txt: the patch $(basename "$p") (looked for \"$what\")"
+        unnamed=$((unnamed + 1))
+    fi
+done
+for d in "$SYSROOT"/share/licenses/*/; do
+    package="$(basename "$d")"
+    if ! grep -q -i -F -- "$package" "$NOTICES"; then
+        echo "   Not named in THIRD-PARTY-NOTICES.txt: the package $package, whose licence is in the sysroot's share/licenses"
+        unnamed=$((unnamed + 1))
+    fi
+done
+[ "$unnamed" = "0" ] || fail "Resources/THIRD-PARTY-NOTICES.txt doesn't name $unnamed things the app ships (listed above)." \
+    "Add each to the notices, with its licence and where its source is, commit, then build again."
+info "The third-party notices name every patch and every package with a licence text"
 
 # The README's rule: earlier xorriso makes install ISOs Windows can't boot.
 XORRISO_VERSION="$("$SYSROOT/bin/xorriso" -version 2>/dev/null | sed -nE 's/^(GNU )?xorriso ([0-9]+\.[0-9]+\.[0-9]+(\.pl[0-9]+)?).*/\2/p' | sed -n 1p)"
@@ -233,9 +275,9 @@ BUILD_NUMBER="$(echo "$SETTINGS" | sed -nE 's/^ *CURRENT_PROJECT_VERSION = (.*)$
     || fail "No release notes for $VERSION." "Add an entry for $VERSION at the top of ReleaseNotes.all in app/AVMUpdater.swift, a few plain lines, then build again."
 info "Version $VERSION, build $BUILD_NUMBER"
 
-# MARK: - 2. Archive
+# MARK: - 2. Unit tests, then the archive
 
-step "Archiving Guest House $VERSION (this takes several minutes)"
+step "Checking that every change is committed"
 
 # Built from a commit, and that commit recorded now (2026-10-28, fourth
 # audit): the archive compiles the working tree, so uncommitted or untracked
@@ -244,13 +286,56 @@ step "Archiving Guest House $VERSION (this takes several minutes)"
 if [ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=normal 2>/dev/null)" ]; then
     fail "The working tree has changes that aren't committed." "Commit or stash them (git status lists them), then build again."
 fi
+# 2026-12-09, tenth audit #6.9: nor a file git ignores (a stray .log, a
+# firmware file) inside the folders Xcode puts into the app whole: git status
+# doesn't list those, and the file shipped as a resource no commit has.
+# Finder's .DS_Store files are left out: Xcode doesn't bundle them.
+IGNORED_IN_SOURCES="$(git -C "$REPO_ROOT" status --porcelain --ignored -- AVM AVMUSBHelper AVMWindowsApp 2>/dev/null | sed -n 's/^!! //p' | grep -v '\.DS_Store$' || true)"
+if [ -n "$IGNORED_IN_SOURCES" ]; then
+    echo "$IGNORED_IN_SOURCES" | sed 's/^/   /'
+    fail "Files that git ignores are in the folders Xcode puts into the app whole (listed above), so they would ship though no commit has them." \
+         "Move them out of AVM, AVMUSBHelper and AVMWindowsApp, or delete them, then build again."
+fi
 BUILT_COMMIT="$(git -C "$REPO_ROOT" rev-parse HEAD)"
+info "Building commit ${BUILT_COMMIT:0:7}"
+
+# 2026-12-09, tenth audit #6.3: nothing on the way to a release ran the unit
+# tests. They ran only on GitHub, red for weeks for want of runners, so a
+# release could be built from a commit where they fail. One of them is a
+# release check by design: it fails when the USB helper's sources change
+# without a new helperBuildVersion, which leaves the old helper running
+# after the update.
+mkdir -p "$BUILD_DIR"
+if [ "$SKIP_TESTS" = "1" ]; then
+    step "Skipping the unit tests (--skip-tests)"
+    info "WARNING: this build is not tested. Don't publish it; build again without --skip-tests for a release."
+else
+    step "Running the unit tests (about a minute)"
+    TESTS_LOG="$BUILD_DIR/unit-tests.log"
+    tests_rc=0
+    (cd "$REPO_ROOT" && swift test --scratch-path "$BUILD_DIR/swiftpm") >"$TESTS_LOG" 2>&1 || tests_rc=$?
+    # A run that executed no test isn't a pass.
+    if [ "$tests_rc" != "0" ] || ! grep -qE "Executed [1-9][0-9]* tests?, with (0 failures|[0-9]+ tests? skipped and 0 failures)" "$TESTS_LOG"; then
+        echo "   Last lines that name a failure:"
+        grep -E "error:|failed|Executed [0-9]+ tests?" "$TESTS_LOG" | tail -15 | sed 's/^/   /' || true
+        fail "The unit tests failed (swift test, exit $tests_rc)." "Read the full log at $TESTS_LOG, fix what failed, commit, then build again."
+    fi
+    info "$(grep -E "Executed [0-9]+ tests?" "$TESTS_LOG" | tail -1 | sed -E 's/^[[:space:]]*//')"
+    # The tests write nothing into the repository; if they ever do, it's said
+    # here and not as "changed during the archive" below.
+    if [ -n "$(git -C "$REPO_ROOT" status --porcelain --untracked-files=normal 2>/dev/null)" ]; then
+        fail "Running the unit tests changed files in the repository." "Run git status to see which, undo or commit them, then build again."
+    fi
+fi
+
+step "Archiving Guest House $VERSION (this takes several minutes)"
 
 ARCHIVE="$BUILD_DIR/AVM.xcarchive"
 ARCHIVE_LOG="$BUILD_DIR/archive.log"
-mkdir -p "$BUILD_DIR"
 rm -rf "$ARCHIVE" "$BUILD_DIR/Guest House.app" "$OUT_DIR"
 mkdir -p "$OUT_DIR"
+# Tools/publish-release.sh refuses a build whose tests were skipped (tenth audit #6.3).
+if [ "$SKIP_TESTS" = "1" ]; then echo "The unit tests were skipped (--skip-tests)." > "$OUT_DIR/tests-skipped.txt"; fi
 
 # ARCHS=arm64: Guest House runs only on Apple Silicon and the sysroot is arm64
 # only, so a universal build fails to link its x86_64 half.
@@ -430,13 +515,27 @@ info "Guest House and its helper have the hardened runtime and no entitlement th
 # be inside the app (@rpath, @loader_path, @executable_path) or macOS's own
 # (/usr/lib, /System). Anything else works here and fails on every other Mac.
 leaks=0
+absent=0
 while IFS= read -r f; do
     is_macho "$f" || continue
     # Lines ending in ":" are otool's headers (one per architecture in a
     # universal binary such as Sparkle's), not references.
     refs="$(otool -L "$f" 2>/dev/null | awk '!/:$/ {print $1}')"
+    # A library's own name is in that list too; it isn't a reference.
+    own=" $(otool -D "$f" 2>/dev/null | awk '!/:$/ {print $1}' | tr '\n' ' ' || true)"
     for ref in $refs; do
         case "$ref" in
+            @loader_path/*)
+                # 2026-12-09, tenth audit #6.6: and the file it names is in
+                # the app. The build phase that stages the libraries went on
+                # after a failed copy, so a library could be referenced and
+                # not shipped, and nothing here looked.
+                case "$own" in *" $ref "*) continue ;; esac
+                if [ ! -e "$(dirname "$f")/${ref#@loader_path/}" ]; then
+                    echo "   Library missing from the app, needed by ${f#"$APP"/}: $ref"
+                    absent=$((absent + 1))
+                fi
+                ;;
             @*|/usr/lib/*|/System/*) ;;
             *) echo "   Library path outside the app in ${f#"$APP"/}: $ref"; leaks=$((leaks + 1)) ;;
         esac
@@ -444,7 +543,9 @@ while IFS= read -r f; do
 done < <(find "$APP" -type f)
 [ "$leaks" = "0" ] || fail "$leaks library references point outside the app; it would run only on this Mac." \
     "Check that --sysroot names the same folder the build phase used, then build again."
-info "Every library reference is inside the app or macOS."
+[ "$absent" = "0" ] || fail "$absent library references name a file that isn't in the app; what needs it would not start." \
+    "Read the Run Script phase's lines in $ARCHIVE_LOG for the copy that failed, check the sysroot's lib folder, then build again."
+info "Every library reference is inside the app or macOS, and names a file that is there."
 
 # MARK: - Notarizing
 
@@ -614,5 +715,9 @@ CURRENT_STEP="done"
 echo
 echo "== Done. Guest House $VERSION installer:"
 echo "   $DMG"
-echo "   To publish it as an update: Tools/publish-release.sh"
+if [ "$SKIP_TESTS" = "1" ]; then
+    echo "   WARNING: the unit tests were skipped (--skip-tests). This build is not tested; don't publish it."
+else
+    echo "   To publish it as an update: Tools/publish-release.sh"
+fi
 speak "Guest House $VERSION installer is ready."

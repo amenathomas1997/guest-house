@@ -48,7 +48,9 @@
 #      phase stages it as Resources/Licenses. See collect_licenses below.
 #   4. A check of the result against what Guest House actually uses: every
 #      framework and library the Xcode project links, every file the build
-#      phase stages, the deadlock fix, and no Homebrew paths anywhere.
+#      phase stages, every patch looked for in the library it builds into
+#      (probe_of below), and no Homebrew paths anywhere. Only a sysroot that
+#      passes is recorded as built from this checkout's patches.
 #
 # WHERE
 #   The sysroot is built in place, because its libraries record their own
@@ -121,6 +123,9 @@ Options:
   --mark-built    Record that the sysroot at --out was built from this
                   checkout's patches, after QEMU was rebuilt by hand from
                   exactly them, and stop. Tools/build-installer.sh checks it.
+                  Each patch is looked for in its library first, and a patch
+                  changed since the last record needs its library rebuilt
+                  since; nothing is recorded when one is missing.
   --licenses-only Collect the licence texts of every source tarball and
                   clone into the existing sysroot's share/licenses, and
                   stop. About a minute; the normal build does it too.
@@ -157,7 +162,8 @@ step() {
 info() { echo "   $1"; }
 
 speak() {
-    if [ "$SPEAK" = "1" ] && command -v say >/dev/null 2>&1; then say "$1" || true; fi
+    # A minute at most (2026-12-09): with the Mac's sound output not answering, say waited without end and the script with it.
+    if [ "$SPEAK" = "1" ] && command -v say >/dev/null 2>&1; then perl -e 'alarm shift; exec @ARGV' 60 say "$1" || true; fi
 }
 
 fail() {
@@ -235,9 +241,249 @@ for p in "$REPO_ROOT"/Tools/sysroot-patches/clones/*.patch; do
         *) fail "Tools/sysroot-patches/clones/$(basename "$p") isn't applied by this script." "Clone patches are named <clone>+<what>.patch, for WebKit or libepoxy; add the clone to the rewrite of UTM's GPU block first." ;;
     esac
 done
+
+# MARK: - Patch probes
+
+# 2026-12-09, tenth audit #6.2: every patch is looked for in the library it
+# builds into, by the full build and by --mark-built. Five were looked for,
+# and --mark-built recorded all of them as built without looking at
+# anything: a patch added here whose library was never rebuilt (the two that
+# keep guests off the Mac's own loopback among them) was recorded as built
+# with the rest, and the release gate in Tools/build-installer.sh passed.
+problems=0
+problem() { echo "   MISSING OR WRONG: $1"; problems=$((problems + 1)); }
+
+# The file in the sysroot a patch builds into, by the package its name
+# starts with.
+built_into() {
+    case "$1" in
+        qemu-*)             echo "lib/libqemu-aarch64-softmmu.dylib" ;;
+        libslirp-*)         echo "lib/libslirp.0.dylib" ;;
+        glib-*)             echo "lib/libglib-2.0.0.dylib" ;;
+        gst-plugins-good-*) echo "lib/gstreamer-1.0/libgstosxaudio.a" ;;
+        usbredir-*)         echo "lib/libusbredirhost.1.dylib" ;;
+        WebKit+*)           echo "lib/libEGL.dylib" ;;
+        libepoxy+*)         echo "lib/libepoxy.0.dylib" ;;
+        *) return 1 ;;
+    esac
+}
+
+# How each patch is found in its library: "kind|what". A new patch needs a
+# line here, or the script stops before it builds anything.
+#   text    a message the patch adds, among the library's strings
+#   import  a system function only the patch calls
+#   device  a QEMU device the patch adds
+#   none    nothing can be looked for; what follows says why
+# The other kinds are each one patch's own check, in probe_patches.
+probe_of() {
+    case "$1" in
+        glib-*+poll-not-select.patch)                        echo "import|_kevent" ;;
+        gst-plugins-good-*+osxaudio-drop-on-pause.patch)     echo "osxaudio|" ;;
+        libslirp-*+no-host-loopback-addresses.patch)         echo "slirp-loopback|" ;;
+        qemu-*+coreaudio-output-unit-and-microphone.patch)   echo "text|Could not open the microphone - no default input device" ;;
+        qemu-*+coreaudio-output-unit-device.patch)           echo "text|coreaudio: playing through the chosen device" ;;
+        qemu-*+hda-per-ear-levels.patch)                     echo "text|avm-left" ;;
+        qemu-*+hvf-dirty-tracking-keeps-rom-read-only.patch) echo "none|it changes only instructions, and adds no text or name to find" ;;
+        qemu-*+hvf-no-isv-log.patch)                         echo "text|AVM: data abort with no instruction information" ;;
+        qemu-*+metal-needs-opengl.patch)                     echo "none|it only lets QEMU build without OpenGL, and changes nothing in a build that has it" ;;
+        qemu-*+no-host-loopback.patch)                       echo "qemu-loopback|" ;;
+        qemu-*+open-file-limit.patch)                        echo "text|AVM: open file limit" ;;
+        qemu-*+tpm-tis-sysbus-ppi.patch)                     echo "tpm-ppi|x-ppibase" ;;
+        qemu-*+usb-camera.patch)                             echo "device|usb-camera" ;;
+        qemu-*+usb-hid-bridge.patch)                         echo "device|usb-hid-bridge" ;;
+        qemu-*+usb-kbd-qnum-keys.patch)                      echo "kbd-table|" ;;
+        usbredir-*+interrupt-out-transfers.patch)            echo "usbredir|" ;;
+        WebKit+angle-dylibs.patch)                           echo "none|it adds no text of its own to find; without it QEMU with 3D stops at start" ;;
+        libepoxy+angle-dylibs.patch)                         echo "text|@loader_path/libEGL.dylib" ;;
+        *) return 1 ;;
+    esac
+}
+for p in "$REPO_ROOT"/Tools/sysroot-patches/*.patch "$REPO_ROOT"/Tools/sysroot-patches/clones/*.patch; do
+    if ! probe_of "$(basename "$p")" >/dev/null || ! built_into "$(basename "$p")" >/dev/null; then
+        fail "$(basename "$p") has no check in this script, so nothing would notice a sysroot built without it." \
+             "Add a line for it to probe_of in Tools/build-sysroot.sh (a message or a name the patch puts into its library, or \"none\" and why), and its package to built_into if it is a new one."
+    fi
+done
+
+# True when the library's strings hold the text.
+has_text() {
+    local found
+    found="$(strings "$1" 2>/dev/null | grep -c -F -- "$2" || true)"
+    [ "${found:-0}" -gt 0 ]
+}
+
+# True when the file holds these bytes, given in hex.
+has_bytes() {
+    python3 -c 'import sys; sys.exit(0 if bytes.fromhex(sys.argv[2]) in open(sys.argv[1], "rb").read() else 1)' "$1" "$2"
+}
+
+# One function's instructions, from its name to the next one. For the two
+# loopback patches, which add no text and no name: they are found by what
+# they compile to. otool is cut off once the function has passed, which is
+# not a failure.
+function_code() {
+    { otool -tV -p "$2" "$1" 2>/dev/null || true; } | awk 'NR > 2 && /^_[A-Za-z0-9_.$]+:$/ && n++ >= 1 { exit } { print }'
+}
+
+# True when QEMU's net_init_slirp stores into the configuration's
+# disable_host_loopback before it calls slirp_new. The configuration is on
+# the stack, its address is the call's first argument, and the field is 0x98
+# into it (SlirpConfig in libslirp 4.9.1's libslirp.h). An unpatched QEMU
+# clears the whole configuration and stores nothing there. Proven both ways
+# 2026-12-09, on the library from before the patch and the one after it. A
+# new compiler may write the store another way: this then says the patch is
+# missing when it isn't, never the reverse.
+sets_disable_host_loopback() {
+    function_code "$1" _net_init_slirp | python3 -c '
+import re, sys
+lines = sys.stdin.read().splitlines()
+call = next((i for i, l in enumerate(lines) if re.search(r"\bbl\b.*_slirp_new\b", l)), None)
+if call is None:
+    sys.exit(1)
+base = None
+for l in reversed(lines[max(0, call - 8):call]):
+    m = re.search(r"\badd\s+x0, sp, #0x([0-9a-f]+)", l)
+    if m:
+        base = int(m.group(1), 16)
+        break
+if base is None:
+    sys.exit(1)
+store = re.compile(r"\bstrb\s+w\d+, \[sp, #0x%x\]" % (base + 0x98))
+sys.exit(0 if any(store.search(l) for l in lines[max(0, call - 60):call]) else 1)
+'
+}
+
+# Adds a problem for every patch its library doesn't show.
+probe_patches() {
+    local p name spec kind what lib file code syms imports redirhost devices tpm_options
+    # The lists read whole first (2026-10-28, fourth audit): grep -q stops at
+    # its first match, and under pipefail QEMU dying of SIGPIPE read as a
+    # missing device.
+    devices=$("$OUT/bin/qemu-system-aarch64" -device help 2>/dev/null || true)
+    tpm_options=$("$OUT/bin/qemu-system-aarch64" -device tpm-tis-device,help 2>/dev/null || true)
+    for p in "$REPO_ROOT"/Tools/sysroot-patches/*.patch "$REPO_ROOT"/Tools/sysroot-patches/clones/*.patch; do
+        name="$(basename "$p")"
+        spec="$(probe_of "$name")" || { problem "$name has no check in probe_of"; continue; }
+        lib="$(built_into "$name")" || { problem "$name has no library in built_into"; continue; }
+        kind="${spec%%|*}"; what="${spec#*|}"
+        file="$OUT/$lib"
+        if [ ! -f "$file" ]; then
+            problem "$lib is not in the sysroot; $name builds into it"
+            continue
+        fi
+        case "$kind" in
+            text)
+                has_text "$file" "$what" || problem "$lib was built without $name (it does not hold \"$what\")"
+                ;;
+            import)
+                imports="$(nm -u "$file" 2>/dev/null || true)"
+                grep -q -x -F -- "$what" <<<"$imports" || problem "$lib was built without $name (it does not call $what)"
+                ;;
+            device)
+                grep -q "\"$what\"" <<<"$devices" \
+                    || problem "QEMU has no $what device (Tools/sysroot-patches/$name)"
+                ;;
+            tpm-ppi)
+                # The TPM's physical presence interface (2026-11-19): without
+                # it Windows 11 logs a TPM error at every boot and can't
+                # provision the TPM.
+                grep -q 'ppi=' <<<"$tpm_options" && has_text "$file" "$what" \
+                    || problem "QEMU's tpm-tis-device has no ppi option (Tools/sysroot-patches/$name)"
+                ;;
+            osxaudio)
+                # The deadlock fix made it into the osxaudio plugin Guest House
+                # links: the render-notify path is gone and the silence path
+                # is there.
+                syms="$(nm "$file" 2>/dev/null || true)"
+                case "$syms" in *gst_core_audio_render_notify*) problem "osxaudio deadlock fix (render notify still present; $name)" ;; esac
+                case "$syms" in *gst_audio_format_info_fill_silence*) ;; *) problem "osxaudio deadlock fix (silence path absent; $name)" ;; esac
+                ;;
+            usbredir)
+                # The helper's usbredirhost sends long interrupt OUT transfers
+                # (2026-10-29): without the patch, a USB braille display types
+                # in Windows and NVDA and JAWS never find it. Read whole
+                # first, as above.
+                redirhost=$(strings "$file" 2>/dev/null || true)
+                if [[ -z "$redirhost" || "$redirhost" == *"interrupt out packet is larger than wMaxPacketSize"* ]]; then
+                    problem "usbredirhost still refuses long interrupt OUT transfers (Tools/sysroot-patches/$name)"
+                fi
+                ;;
+            slirp-loopback)
+                # With the patch, sotranslate_out compares the guest's
+                # destination with 127 (0x7f, or 0x7f000000 before the
+                # shift); without it the function holds neither number.
+                # Proven both ways 2026-12-09, as for QEMU's above, and with
+                # the same limit.
+                code="$(function_code "$file" _sotranslate_out)"
+                grep -q -E '#0x7f(000000)?([^0-9a-f]|$)' <<<"$code" \
+                    || problem "libslirp lets a guest name the Mac's own loopback: sotranslate_out has no check for 127 (Tools/sysroot-patches/$name)"
+                ;;
+            qemu-loopback)
+                sets_disable_host_loopback "$file" \
+                    || problem "QEMU does not turn on libslirp's disable_host_loopback, so guests reach the Mac's own loopback (Tools/sysroot-patches/$name)"
+                ;;
+            kbd-table)
+                # Two rows of hid_usage_keys as the patch writes them.
+                has_bytes "$file" 5a5b6263466b644445676f6a6b68696a \
+                    || problem "$lib was built without $name (usb-kbd's key table has the old rows)"
+                ;;
+            none)
+                info "Not looked for: $name ($what)"
+                ;;
+            *)
+                problem "$name: probe_of names a kind of check, $kind, that probe_patches doesn't have"
+                ;;
+        esac
+    done
+}
+
 if [ "$MARK_BUILT" = "1" ]; then
     [ -f "$MARKER" ] || fail "There is no sysroot made by this script at $OUT." "Pass --out with the sysroot to mark."
-    patch_fingerprint > "$OUT/.avm-sysroot-patches"
+    step "Looking for this checkout's patches in the sysroot's libraries"
+    RECORD="$OUT/.avm-sysroot-patches"
+    BASE="$RECORD"
+    [ -f "$BASE" ] || BASE="$RECORD.unchecked"
+    # 2026-12-09, tenth audit #6.2: a patch that changed since the sysroot
+    # was last recorded is named, and its library has to have been rebuilt
+    # since. The check for a patch can tell that it is there, not which
+    # version of it.
+    if [ -f "$BASE" ]; then
+        old_record="$(cat "$BASE")"
+        if [ "$(sed -n 1p <<<"$old_record")" != "utm $UTM_COMMIT" ]; then
+            problem "the pinned UTM commit is not the one this sysroot was built from; --mark-built can't stand for a whole build"
+        fi
+        while IFS= read -r line; do
+            case "$line" in "utm "*) continue ;; esac
+            if grep -q -x -F -- "$line" <<<"$old_record"; then continue; fi
+            name="$(basename "${line#*  }")"
+            lib="$(built_into "$name")" || continue
+            if [ "$OUT/$lib" -nt "$BASE" ]; then
+                info "Changed since the last record: $name. $lib was rebuilt since, on $(date -r "$OUT/$lib" "+%Y-%m-%d at %H:%M")."
+            else
+                problem "$name changed since the sysroot was last recorded, but $lib, which it builds into, was not rebuilt since"
+            fi
+        done <<< "$FINGERPRINT"
+        # A patch taken out of the checkout: its library is rebuilt without it.
+        while IFS= read -r line; do
+            case "$line" in "utm "*) continue ;; esac
+            path="${line#*  }"
+            if grep -q -F -- "  $path" <<<"$FINGERPRINT"; then continue; fi
+            name="$(basename "$path")"
+            if lib="$(built_into "$name")" && [ "$OUT/$lib" -nt "$BASE" ]; then
+                info "Gone since the last record: $name. $lib was rebuilt since."
+            else
+                problem "$name was taken out since the sysroot was last recorded, but the library it built into was not rebuilt since"
+            fi
+        done <<< "$old_record"
+    else
+        info "This sysroot has no earlier record to compare with; each patch is only looked for."
+    fi
+    probe_patches
+    [ "$problems" = "0" ] || fail "$problems problems with the sysroot (listed above), so nothing was recorded." \
+        "Rebuild each library named above from its patch, then run Tools/build-sysroot.sh --mark-built again. If a patch changed only in its notes and not in its code, say so first with touch on the library named."
+    printf '%s\n' "$FINGERPRINT" > "$RECORD"
+    rm -f "$RECORD.unchecked"
+    info "Every patch that can be looked for is in its library."
     info "Recorded this checkout's patches as the ones $OUT was built from."
     trap - EXIT
     exit 0
@@ -389,7 +635,9 @@ collect_licenses() {
     from_tree ANGLE "$(clone_version "$build/WebKit.git")" "$build/WebKit.git/Source/ThirdParty/ANGLE" LICENSE
     from_tree libepoxy "$(clone_version "$build/libepoxy.git")" "$build/libepoxy.git" COPYING
     from_tree virglrenderer "$(clone_version "$build/virglrenderer.git")" "$build/virglrenderer.git" COPYING
-    [ -d "$build/dxmt.git" ] && from_tree DXMT "$(clone_version "$build/dxmt.git")" "$build/dxmt.git" LICENSE
+    # COPYING.LIB too (2026-12-09, tenth audit #6.5): DXMT's LICENSE says it
+    # is under the LGPL and points to this file for the licence's text.
+    [ -d "$build/dxmt.git" ] && from_tree DXMT "$(clone_version "$build/dxmt.git")" "$build/dxmt.git" LICENSE COPYING.LIB
     from_tree libucontext "$(clone_version "$build/libucontext.git")" "$build/libucontext.git" LICENSE
     pcre2="$( (find "$build"/glib-*/subprojects -maxdepth 1 -type d -name 'pcre2-*' 2>/dev/null || true) | sed -n 1p)"
     [ -n "$pcre2" ] || fail "GLib's PCRE2 subproject was not found under $build." "Run without --licenses-only first, so GLib's build unpacks it."
@@ -614,7 +862,15 @@ PY
 
     step "Building UTM's dependencies (most of an hour)"
 
+    # 2026-12-09, tenth audit #6.8: a sysroot is recorded as built from these
+    # patches only once the checks at the end have passed. The record was
+    # written right after UTM's build, so a sysroot that then failed its
+    # checks ("QEMU has no usb-camera device") kept it, and
+    # Tools/build-installer.sh accepted it. Until the checks pass the record
+    # is .avm-sysroot-patches.unchecked, which --tools-only goes on from and
+    # Tools/build-installer.sh does not accept.
     mkdir -p "$OUT"
+    rm -f "$OUT/.avm-sysroot-patches" "$OUT/.avm-sysroot-patches.unchecked"
     touch "$MARKER"
     UTM_LOG="$PARENT/utm-build.log"
     info "Full log: $UTM_LOG"
@@ -639,16 +895,20 @@ PY
         fail "UTM's dependency build stopped (exit $utm_rc)." "Read $UTM_LOG; the error is usually near the end."
     fi
     touch "$MARKER"
-    printf '%s\n' "$FINGERPRINT" > "$OUT/.avm-sysroot-patches"
+    printf '%s\n' "$FINGERPRINT" > "$OUT/.avm-sysroot-patches.unchecked"
 else
     step "Skipping the UTM build (--tools-only)"
     [ -x "$OUT/host/bin/pkg-config" ] || fail "There is no earlier UTM build in $OUT to add the tools to." "Run without --tools-only first."
     # The re-check the usage text promises (seventh audit): a sysroot built
     # from other patches, or one from before the fingerprint, was called
     # ready and then refused by Tools/build-installer.sh.
-    if [ ! -f "$OUT/.avm-sysroot-patches" ]; then
+    # A build whose checks haven't passed yet is gone on from too (tenth
+    # audit #6.8): its record is the .unchecked one.
+    RECORD="$OUT/.avm-sysroot-patches"
+    [ -f "$RECORD" ] || RECORD="$OUT/.avm-sysroot-patches.unchecked"
+    if [ ! -f "$RECORD" ]; then
         fail "$OUT has no record of the patches it was built from." "Run Tools/build-sysroot.sh (most of an hour), or Tools/build-sysroot.sh --mark-built if its QEMU was rebuilt by hand from exactly this checkout's patches."
-    elif [ "$(cat "$OUT/.avm-sysroot-patches")" != "$FINGERPRINT" ]; then
+    elif [ "$(cat "$RECORD")" != "$FINGERPRINT" ]; then
         fail "$OUT was built from other QEMU or GStreamer patches than this checkout's." "Run Tools/build-sysroot.sh (most of an hour), or Tools/build-sysroot.sh --mark-built if its QEMU was rebuilt by hand from exactly these patches."
     fi
     info "Built from this checkout's patches"
@@ -803,7 +1063,6 @@ collect_licenses
 step "Checking the sysroot against what Guest House uses"
 
 problems=0
-problem() { echo "   MISSING OR WRONG: $1"; problems=$((problems + 1)); }
 
 # What the build phase stages.
 for f in bin/qemu-system-aarch64 bin/qemu-img bin/swtpm lib/libswtpm_libtpms.0.dylib bin/xorriso bin/wimlib-imagex bin/mtools \
@@ -847,14 +1106,10 @@ done <<< "$LINKED"
 XV="$("$OUT/bin/xorriso" -version 2>/dev/null | sed -nE 's/^(GNU )?xorriso ([0-9]+\.[0-9]+\.[0-9]+(\.pl[0-9]+)?).*/\2/p' | sed -n 1p)"
 [ "$XV" = "1.5.8.pl02" ] || problem "xorriso version (got ${XV:-nothing}, expected 1.5.8.pl02)"
 
-# The deadlock fix made it into the osxaudio plugin Guest House links: the
-# render-notify path is gone and the silence path is there.
-OSX_A="$OUT/lib/gstreamer-1.0/libgstosxaudio.a"
-if [ -f "$OSX_A" ]; then
-    SYMS="$(nm "$OSX_A" 2>/dev/null)"
-    case "$SYMS" in *gst_core_audio_render_notify*) problem "osxaudio deadlock fix (render notify still present)" ;; esac
-    case "$SYMS" in *gst_audio_format_info_fill_silence*) ;; *) problem "osxaudio deadlock fix (silence path absent)" ;; esac
-fi
+# Every patch, in the library it builds into (tenth audit #6.2; probe_of
+# above). The osxaudio, usb-camera, usb-hid-bridge, TPM and usbredir checks
+# that were here are among them.
+probe_patches
 
 # Nothing may point into Homebrew: it isn't on testers' Macs.
 brew_refs=0
@@ -873,31 +1128,26 @@ done < <(find "$OUT/bin" "$OUT/lib" "$OUT/Frameworks" -type f \( -perm -u+x -o -
 # its first match, and under pipefail QEMU dying of SIGPIPE read as a
 # missing device.
 devices=$("$OUT/bin/qemu-system-aarch64" -device help 2>/dev/null || true)
-grep -q '"usb-camera"' <<<"$devices" \
-    || problem "QEMU has no usb-camera device (Tools/sysroot-patches/qemu-10.0.12-utm+usb-camera.patch)"
-grep -q '"usb-hid-bridge"' <<<"$devices" \
-    || problem "QEMU has no usb-hid-bridge device (Tools/sysroot-patches/qemu-10.0.12-utm+usb-hid-bridge.patch)"
-# The TPM's physical presence interface (2026-11-19): without it Windows 11
-# logs a TPM error at every boot and can't provision the TPM.
-tpm_options=$("$OUT/bin/qemu-system-aarch64" -device tpm-tis-device,help 2>/dev/null || true)
-grep -q 'ppi=' <<<"$tpm_options" \
-    || problem "QEMU's tpm-tis-device has no ppi option (Tools/sysroot-patches/qemu-10.0.12-utm+tpm-tis-sysbus-ppi.patch)"
 grep -q '"virtio-gpu-gl-pci"' <<<"$devices" \
     || problem "QEMU has no virtio-gpu-gl-pci: it was built without OpenGL or virglrenderer"
-# The helper's usbredirhost sends long interrupt OUT transfers (2026-10-29):
-# without the patch, a USB braille display types in Windows and NVDA and
-# JAWS never find it. Read whole first, as above.
-redirhost=$(strings "$OUT/lib/libusbredirhost.1.dylib" 2>/dev/null || true)
-if [[ -z "$redirhost" || "$redirhost" == *"interrupt out packet is larger than wMaxPacketSize"* ]]; then
-    problem "usbredirhost still refuses long interrupt OUT transfers (Tools/sysroot-patches/usbredir-0.14.0+interrupt-out-transfers.patch)"
-fi
 for lib in libEGL.dylib libGLESv2.dylib libepoxy.0.dylib libvirglrenderer.1.dylib; do
     [ -f "$OUT/lib/$lib" ] || problem "$lib is missing: Linux 3D acceleration needs it"
 done
 
-[ "$problems" = "0" ] || fail "$problems problems with the sysroot (listed above)."
+# Recorded as built from this checkout's patches only now (2026-12-09,
+# tenth audit #6.8), and a sysroot that fails loses the record it had, so
+# Tools/build-installer.sh refuses it until it passes.
+if [ "$problems" != "0" ]; then
+    if [ -f "$OUT/.avm-sysroot-patches" ]; then
+        mv -f "$OUT/.avm-sysroot-patches" "$OUT/.avm-sysroot-patches.unchecked"
+    fi
+    fail "$problems problems with the sysroot (listed above). It is not recorded as built, so Tools/build-installer.sh will refuse it." \
+         "Put right what each line names, then run Tools/build-sysroot.sh --tools-only, which checks again without the hour's build."
+fi
+printf '%s\n' "$FINGERPRINT" > "$OUT/.avm-sysroot-patches"
+rm -f "$OUT/.avm-sysroot-patches.unchecked"
 info "Every framework and library Guest House links is present."
-info "QEMU $("$OUT/bin/qemu-system-aarch64" --version 2>/dev/null | sed -n 1p | sed -E 's/.*version ([^ ]+).*/\1/'), xorriso $XV, osxaudio deadlock fix in place, no Homebrew links."
+info "QEMU $("$OUT/bin/qemu-system-aarch64" --version 2>/dev/null | sed -n 1p | sed -E 's/.*version ([^ ]+).*/\1/'), xorriso $XV, every patch that can be looked for in its library, no Homebrew links."
 
 # MARK: - Done
 

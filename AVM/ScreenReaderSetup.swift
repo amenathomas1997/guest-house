@@ -60,8 +60,14 @@ extension VMManager {
     /// AVM-NOUSER and ends the script (2026-11-09, fourth audit #12): at the
     /// sign-in screen, or for someone signed in only over Remote Desktop,
     /// the name is empty and the path became C:\Users\AppData\Roaming.
+    /// And $h to that account's profile folder, as Windows' own list of
+    /// profiles has it (2026-12-09, tenth audit #3.11): it was taken to be
+    /// C:\Users\ and the account's name, which it isn't for a renamed
+    /// account or a profile whose folder got a suffix; Save then said the
+    /// machine had no NVDA settings, and Apply failed at the move.
+    /// C:\Users\ and the name only when the list can't be read.
     private var signedInUser: String {
-        #"$u = (Get-CimInstance Win32_ComputerSystem).UserName; if ($u) { $u = $u.Split('\')[-1] }; if (-not $u) { 'AVM-NOUSER'; return }"#
+        #"$u = (Get-CimInstance Win32_ComputerSystem).UserName; $h = $null; if ($u) { try { $avmSid = (New-Object Security.Principal.NTAccount($u)).Translate([Security.Principal.SecurityIdentifier]).Value; $h = (Get-ItemProperty -LiteralPath "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$avmSid" -ErrorAction Stop).ProfileImagePath } catch { $h = $null }; $u = $u.Split('\')[-1] }; if (-not $u) { 'AVM-NOUSER'; return }; if (-not $h -or -not (Test-Path -LiteralPath $h -PathType Container)) { $h = "C:\Users\$u" }"#
     }
 
     /// Save and Apply run as SYSTEM in the signed-in user's own AppData,
@@ -142,7 +148,7 @@ extension VMManager {
                     \(Self.windowsLinkChecks)
                     try {
                       \(signedInUser)
-                      $d = "C:\\Users\\$u\\AppData\\Roaming\\nvda"
+                      $d = "$h\\AppData\\Roaming\\nvda"
                       Remove-Item -Force '\(inGuest)' -ErrorAction SilentlyContinue
                       AvmNoLink $d
                       if (Test-Path "$d\\nvda.ini") {
@@ -236,7 +242,7 @@ extension VMManager {
                     \(Self.windowsLinkChecks)
                     try {
                       \(signedInUser)
-                      $d = "C:\\Users\\$u\\AppData\\Roaming\\nvda"; $n = "C:\\ProgramData\\AVM\\sr-new-" + [guid]::NewGuid().ToString('N')
+                      $d = "$h\\AppData\\Roaming\\nvda"; $n = "C:\\ProgramData\\AVM\\sr-new-" + [guid]::NewGuid().ToString('N')
                       foreach ($p in $d, "$d-before-avm", "$d-before-avm-last", "$d-avm-new") { AvmNoLink $p }
                       AvmRemoveTree "$d-avm-new"
                       Add-Type -AssemblyName System.IO.Compression.FileSystem

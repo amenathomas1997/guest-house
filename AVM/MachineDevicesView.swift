@@ -46,9 +46,12 @@ struct MachineDevicesView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): scrolls when it is
+        // taller than the screen has room for, the buttons kept in view
+        // (SheetScroll, LinuxISODownload.swift).
+        SheetScroll(minWidth: 480) {
             Text("Devices in \(machine.machineName)")
-                .font(.title2)
+                .font(TextSize.font(.title2))
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityHeading(.h1)
             Text("Your Mac doesn't use these while they're in \(machine.machineName). Return one to give it back to your Mac.")
@@ -56,6 +59,7 @@ struct MachineDevicesView: View {
 
             if returnable == 0 && keyboard == nil {
                 Text("No devices are in \(machine.machineName) now.")
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             if !usbDevices.isEmpty {
@@ -63,9 +67,14 @@ struct MachineDevicesView: View {
                 ForEach(usbDevices, id: \.self) { device in
                     HStack {
                         Text("\(device.displayName), USB.")
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer()
+                        // 2026-12-09, WCAG audit F6 (2.5.3): in this window
+                        // a button's name for VoiceOver starts with the
+                        // words shown on it, and the device follows; it was
+                        // "Return <device> to the Mac".
                         Button("Return to Mac") { run { await usb.detach(device) } }
-                            .accessibilityLabel("Return \(device.displayName) to the Mac")
+                            .accessibilityLabel("Return to Mac, \(device.displayName)")
                     }
                 }
             }
@@ -75,9 +84,10 @@ struct MachineDevicesView: View {
                 ForEach(bluetoothDevices, id: \.id) { device in
                     HStack {
                         Text("\(device.name), Bluetooth.")
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Button("Return to Mac") { run { await bluetooth.detach(device.id) } }
-                            .accessibilityLabel("Return \(device.name) to the Mac")
+                            .accessibilityLabel("Return to Mac, \(device.name)")
                     }
                 }
             }
@@ -90,7 +100,8 @@ struct MachineDevicesView: View {
                             .fixedSize(horizontal: false, vertical: true)
                         Spacer()
                         Button("Keep on Mac") { bluetooth.keepOnMac(device.id) }
-                            .accessibilityLabel("Keep \(device.name) on the Mac when it reconnects")
+                            .accessibilityLabel("Keep on Mac, \(device.name)")
+                            .accessibilityHint("It stays on your Mac when it reconnects.")
                     }
                 }
             }
@@ -101,23 +112,19 @@ struct MachineDevicesView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            HStack {
-                Button("Return All to Mac") { run { await returnAll() } }
-                    .accessibilityHint("Gives back every USB and Bluetooth device in \(machine.machineName)")
-                    .disabled(returnable == 0)
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
+        } buttons: {
+            Button("Return All to Mac") { run { await returnAll() } }
+                .accessibilityHint("Gives back every USB and Bluetooth device in \(machine.machineName)")
+                .disabled(returnable == 0)
+            Button("Done") { dismiss() }
+                .keyboardShortcut(.cancelAction)
         }
         .disabled(busy)
-        .padding(24)
-        .frame(minWidth: 480)
     }
 
     private func section(_ title: String) -> some View {
         Text(title)
-            .font(.headline)
+            .font(TextSize.font(.headline))
             .accessibilityAddTraits(.isHeader)
             .accessibilityHeading(.h2)
     }

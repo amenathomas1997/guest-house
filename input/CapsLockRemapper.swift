@@ -188,7 +188,7 @@ final class CapsLockRemapper {
         guard let existing = readCurrentMapping() else {
             AVMLog.write("Guest House: CapsLockRemapper — FAILED to read current mapping; NOT applying (fail safe).")
             Announcer.shared.announce(
-                "Caps Lock setup failed. Screen reader commands may not work.",
+                "Caps Lock setup failed. Screen reader commands may not work. Next: return to the Mac with Control-Command-Escape and enter the machine again. Until then, use Insert as the screen reader key if your keyboard has one.",
                 tone: .failure)
             return
         }
@@ -249,7 +249,7 @@ final class CapsLockRemapper {
         } else {
             AVMLog.write("Guest House: CapsLockRemapper — could not encode saved mapping; NOT applying (fail safe).")
             Announcer.shared.announce(
-                "Caps Lock setup failed. Screen reader commands may not work.",
+                "Caps Lock setup failed. Screen reader commands may not work. Next: return to the Mac with Control-Command-Escape and enter the machine again. Until then, use Insert as the screen reader key if your keyboard has one.",
                 tone: .failure)
             return
         }
@@ -275,7 +275,7 @@ final class CapsLockRemapper {
                 AVMLog.write("Guest House: CapsLockRemapper — apply FAILED; flag cleared.")
             }
             Announcer.shared.announce(
-                "Caps Lock setup failed. Screen reader commands may not work.",
+                "Caps Lock setup failed. Screen reader commands may not work. Next: return to the Mac with Control-Command-Escape and enter the machine again. Until then, use Insert as the screen reader key if your keyboard has one.",
                 tone: .failure)
         }
     }
@@ -383,7 +383,7 @@ final class CapsLockRemapper {
             log("Guest House: CapsLockRemapper — restore FAILED (\(context)); flag left set for next launch.")
             if announceFailure {
                 Announcer.shared.announce(
-                    "Caps Lock could not be returned to normal. Restart your Mac to fix it.",
+                    "Caps Lock could not be returned to normal. Next: restart your Mac to fix it.",
                     tone: .failure)
             }
         }

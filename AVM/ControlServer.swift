@@ -41,7 +41,7 @@ final class ControlServer {
         // from a crash and goes.
         if Self.someoneAnswers(at: url.path) {
             AVMLog.write("Guest House: Control — another Guest House is listening at \(url.path); leaving it.")
-            Announcer.shared.announce("This copy of Guest House can't be reached by avmctl or Send to Virtual Machine. Reason: another copy of Guest House is already answering them. Next: quit the other copy, then open this one again.", tone: .failure)
+            Announcer.shared.announce("This copy of Guest House can't be reached by its command-line tool, avmctl, or by Send to Virtual Machine. Reason: another copy of Guest House is already answering them. Next: quit the other copy, then open this one again.", tone: .failure)
             return
         }
         unlink(url.path)
@@ -51,7 +51,7 @@ final class ControlServer {
             if s >= 0 { close(s) }
             // Said (2026-11-09, fourth audit #20): a long home-folder path
             // over the socket limit only reached the log.
-            Announcer.shared.announce("avmctl and Send to Virtual Machine won't reach Guest House this time. Reason: Guest House couldn't open its control connection. Next: quit and open Guest House again, and if it happens again, report the problem from the Help menu.", tone: .failure)
+            Announcer.shared.announce("Guest House's command-line tool, avmctl, and Send to Virtual Machine won't reach Guest House this time. Reason: Guest House couldn't open the connection they use. Next: quit and open Guest House again. If it happens again, choose Help, then Report a Problem.", tone: .failure)
             return
         }
         chmod(url.path, 0o600)
@@ -233,7 +233,7 @@ final class ControlServer {
             // down" was the last word, though X kept running.
             Task {
                 do { try await session.stopGracefully() }
-                catch { Announcer.shared.announce("\(name) didn't shut down. Reason: \(error.localizedDescription)", tone: .failure) }
+                catch { Announcer.shared.announce("\(name) didn't shut down. Reason: \(error.localizedDescription) Next: choose Shut Down again, or Force Stop.", tone: .failure) }
             }
             return ["ok": true, "message": "Asked \(name) to shut down."]
 
@@ -280,6 +280,16 @@ final class ControlServer {
         // A machine's own app in Command-Tab, switched to (2026-10-30,
         // WindowsApps.swift): its window forward and the keyboard in it.
         case "enter-machine":
+            // 2026-12-09, tenth audit #4.8: not under a question or a sheet
+            // in Guest House. The question took every key, with the lock on
+            // and "Entering" said, and on a non-US layout the lock's
+            // Command-Q and Command-V remap made Q and V the wrong letters in
+            // the question's own field. Guest House comes forward to show
+            // it, and the machine's Mac app says why.
+            if MachineSessions.questionIsOpen {
+                NSApp.activate(ignoringOtherApps: true)
+                return fail("Guest House is asking a question. Next: answer it, then switch to \(name) again.")
+            }
             BackgroundMode.shared.comeForward(announce: false)
             if isMac {
                 guard mac.runningID == config.id else { return fail("\(name) isn't running.") }
@@ -298,10 +308,23 @@ final class ControlServer {
             let key = request["app"] as? String ?? ""
             let appName = request["name"] as? String ?? "The app"
             guard !key.isEmpty else { return fail("Guest House didn't understand the request.") }
-            let result = switch command {
-            case "launch-app": WindowsApps.shared.launch(machine: config.id, appKey: key, name: appName)
-            case "pin-app": await WindowsApps.shared.pin(machine: config.id, appKey: key, name: appName)
-            default: WindowsApps.shared.unpin(machine: config.id, appKey: key)
+            // The answer to launch-app comes once Guest House is in
+            // Windows, or has said why not yet (2026-12-09, tenth audit
+            // #4.1): "show" has the app's Mac app show the message in its
+            // window, "spoken" that Guest House has said it, "failed" that
+            // the app won't open. "by": "switch" when the person only
+            // switched to the Mac app (#5.5).
+            if command == "launch-app" {
+                let answer = await WindowsApps.shared.launch(machine: config.id, appKey: key, name: appName,
+                                                             bySwitch: request["by"] as? String == "switch")
+                return ["ok": answer.ok, "message": answer.message, "show": answer.show,
+                        "spoken": answer.spoken, "failed": answer.failed]
+            }
+            let result: (ok: Bool, message: String)
+            if command == "pin-app" {
+                result = await WindowsApps.shared.pin(machine: config.id, appKey: key, name: appName)
+            } else {
+                result = WindowsApps.shared.unpin(machine: config.id, appKey: key)
             }
             return ["ok": result.ok, "message": result.message]
 

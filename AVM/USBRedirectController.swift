@@ -373,21 +373,24 @@ final class USBRedirectController: ObservableObject {
             return false
         }
         guard let manager = machine ?? VMManager.shared, case .running = manager.state else {
-            say("The virtual machine is not running. Start it, then attach \(device.displayName).", tone: .failure, quiet: quiet)
+            say("The virtual machine is not running. Next: start it, then attach \(device.displayName).", tone: .failure, quiet: quiet)
             return false
         }
         if refusesStorage(device) { return false }
         if let port = portByDevice[device] {
             let name = machineByDevice[device]?.manager?.machineName ?? "the virtual machine"
-            say("\(device.displayName) is already attached to \(name) on port \(port).", tone: .info, quiet: quiet)
+            say("\(device.displayName) is already attached to \(name).", tone: .info, quiet: quiet)
             return true
         }
         guard let port = freePort(on: manager) else {
-            say("All \(USBRedirectController.ports.count) USB slots are in use. Next: detach a device, then attach \(device.displayName).", tone: .failure, quiet: quiet)
+            say("All \(USBRedirectController.ports.count) USB slots are in use. Next: choose Return Devices to Mac in the Virtual Machine menu and return one, then attach \(device.displayName).", tone: .failure, quiet: quiet)
             return false
         }
         guard let socketPath = manager.usbRedirSocketPath(port: port) else {
-            say("The virtual machine has no socket directory. Step: socket path. Next: wait for the VM to finish starting.", tone: .failure, quiet: quiet)
+            // 2026-12-09, WCAG audit W4 (3.3.1): said without QEMU, QMP, sockets
+            // or step names, here and below; the log lines beside them have those.
+            log("attach: no USB redirect socket path for port \(port)")
+            say("The virtual machine isn't ready for USB devices yet. Next: wait for it to finish starting, then attach \(device.displayName) again.", tone: .failure, quiet: quiet)
             return false
         }
 
@@ -403,7 +406,7 @@ final class USBRedirectController: ObservableObject {
             portByDevice[device] = nil
             machineByDevice[device] = nil
             log("QMP attach failed for \(device.description): \(error)")
-            say("QEMU refused the USB redirection port. Step: QMP device add. Reason: \(error.localizedDescription). Next: check the diagnostic log.", tone: .failure, quiet: quiet)
+            say("\(device.displayName) wasn't sent: the machine didn't make a place for it. Reason: \(error.localizedDescription) Next: try again. If it fails again, restart the machine.", tone: .failure, quiet: quiet)
             return false
         }
         log("port \(port) -> \(device.description)")
@@ -434,7 +437,7 @@ final class USBRedirectController: ObservableObject {
                         self.log("no approval for \(device.description); not sent")
                         // Said (2026-10-28, fifth audit): the approval dialog
                         // was the last word.
-                        self.announce("\(device.displayName) stayed on the Mac: Guest House's helper wasn't allowed in time, or it was unplugged. Try Attach USB Device again.", tone: .info)
+                        self.announce("\(device.displayName) stayed on the Mac: Guest House's helper wasn't allowed in time, or it was unplugged. Next: choose Attach USB Device again.", tone: .info)
                         return
                     }
                     guard let manager, case .running = manager.state, USBHotPlugWatcher.shared.isPresent(device) != false else {
@@ -471,7 +474,7 @@ final class USBRedirectController: ObservableObject {
             break   // the client has asked for its approval, or said why it isn't starting
         case .failure(let error):
             log("restart failed: \(error)")
-            announce("Guest House's USB helper didn't restart. Reason: \(error). Next: quit and reopen Guest House, or restart your Mac.", tone: .failure)
+            announce("Guest House's USB helper didn't restart. Next: quit and reopen Guest House, or restart your Mac. If it still doesn't, choose Help, then Report a Problem.", tone: .failure)
         }
     }
 
@@ -623,7 +626,7 @@ final class USBRedirectController: ObservableObject {
             log("QEMU port \(port) removed")
         } catch {
             log("QMP detach of port \(port) failed: \(error)")
-            announce("The USB redirection port for \(device.displayName) could not be removed from QEMU. Step: QMP device delete. Reason: \(error.localizedDescription). Next: restart the virtual machine before the next attach.", tone: .failure)
+            announce("\(device.displayName) is back on the Mac, but the machine still holds its place. Next: restart the machine before you send a device again.", tone: .failure)
         }
     }
 

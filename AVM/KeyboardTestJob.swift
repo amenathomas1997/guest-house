@@ -298,6 +298,17 @@ enum KeyboardTestJob {
         func spiceConnected(_ connection: CSConnection) {
             if let sharedFolder {
                 connection.session.setSharedDirectory(sharedFolder, readOnly: false)
+            } else {
+                // An empty folder, as the app's own client shares when none
+                // is chosen (VMView, emptyShare). 2026-12-09: with nothing
+                // set, CocoaSpice shares ~/Documents/Public, and the Ubuntu
+                // typing job's guest asked for its listing as it shut down:
+                // a test copy has no leave to read Documents, macOS put up
+                // its question, the open waited on it on SPICE's thread, and
+                // the job hung at its end until it was killed, 24 minutes on.
+                let empty = FileManager.default.temporaryDirectory.appendingPathComponent("avm-no-shared-folder", isDirectory: true)
+                try? FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+                connection.session.setSharedDirectory(empty.path, readOnly: true)
             }
         }
         /// As SPICECoordinator.sharedFolderChanged does it: on SPICE's thread.

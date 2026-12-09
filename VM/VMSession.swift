@@ -43,11 +43,12 @@ final class VMSession: ObservableObject {
 
     // MARK: - Init
 
-    /// The session for the VM that is running now, for code outside the
-    /// view tree: quitting Guest House shuts it down through here (2026-10-25).
-    /// Weak, like VMManager.shared: ContentView owns the session.
-    /// The machine in front (MachineSessions), several being able to run
-    /// at once since 2026-10-27.
+    /// The session of the machine in front, for code outside the view
+    /// tree (2026-10-25). MachineSessions owns every session and says which
+    /// is in front, several being able to run at once since 2026-10-27.
+    /// (2026-12-09, tenth audit: this said ContentView owned the session
+    /// and that quitting shut it down through here; the quit goes through
+    /// MachineSessions' whole list.)
     static var current: VMSession? { MachineSessions.shared.current }
 
     /// Renamed while running (2026-11-10, fourth audit of 2026-11-09 #18):
@@ -120,8 +121,11 @@ final class VMSession: ObservableObject {
         try await manager.startVM(configuration: configuration)
     }
 
-    func stop() async throws {
-        try await manager.stopVM()
+    /// Quit Now (2026-10-29, seventh audit): the shutdown wait, if one is
+    /// running, must not read the end as a clean shut down.
+    func terminateForQuit() {
+        forceStopRequested = true
+        manager.terminateForQuit()
     }
 
     /// The main window's Stop. Asks Windows to shut down and waits until it
@@ -132,18 +136,14 @@ final class VMSession: ObservableObject {
     /// right after the request. VMManager's deinit then killed QEMU in the
     /// middle of Windows' shutdown, like pulling the plug, with nothing in
     /// the log, no Stopped state, and the USB watcher left running.
+    /// (2026-12-09, tenth audit: MachineSessions keeps the session now, and
+    /// QEMU's stderr handler holds the manager while QEMU runs, so that
+    /// can't happen today; the wait is still what speaks the shutdown.)
     ///
     /// Never force-stops on its own: a Windows update can make shutdown take
     /// many minutes. After two minutes it reminds the user once, then keeps
     /// waiting. A paused VM is resumed first, because the shutdown request
     /// only reaches a running guest. Wording approved by Allison 2026-09-27.
-    /// Quit Now (2026-10-29, seventh audit): the shutdown wait, if one is
-    /// running, must not read the end as a clean shut down.
-    func terminateForQuit() {
-        forceStopRequested = true
-        manager.terminateForQuit()
-    }
-
     func stopGracefully() async throws {
         forceStopRequested = false
         // Once (2026-10-29, seventh audit): a second Shut Down started a
@@ -153,7 +153,7 @@ final class VMSession: ObservableObject {
         }
         // A restore point under way finishes first (seventh audit).
         if manager.takingRestorePoint {
-            Announcer.shared.announce("\(configuration.name) is taking a restore point, and shuts down when that's done.", tone: .info)
+            Announcer.shared.announce("\(configuration.name) is saving a restore point, and shuts down when that's done.", tone: .info)
             while manager.takingRestorePoint { try? await Task.sleep(for: .milliseconds(200)) }
         }
         // A save under way finishes first (2026-10-29, sixth audit): a paused
@@ -161,7 +161,7 @@ final class VMSession: ObservableObject {
         // was said, and then the shut down was refused. The save stops it.
         if let saving = manager.savingTask {
             AVMLog.write("VMSession: stopGracefully: a save is under way; waiting for it")
-            Announcer.shared.announce("\(configuration.name) is being saved, and stops when that's done.", tone: .info)
+            Announcer.shared.announce("\(configuration.name) is being saved, and turns off when that's done.", tone: .info)
             _ = await saving.value
             switch manager.state {
             case .running, .paused: break   // the save failed: shut down as asked
@@ -194,9 +194,18 @@ final class VMSession: ObservableObject {
         var reminded = false
         var askedAgent = false
         var warnedAboutAgent = false
-        // When the agent is asked: 15 seconds after the warning that says
+        // When the agent is asked: 30 seconds after the warning that says
         // so, however long the warning's own question took (sixth audit).
-        var agentAt = agentAfter
+        // 2026-12-09, WCAG audit W12 (2.2.1): it was 15 seconds, with no
+        // way to ask for more, and nobody enters a machine and answers a
+        // "save your work?" question by screen reader in 15 seconds. Now 30,
+        // and the count stops while the keyboard is in the machine: the
+        // person is answering. When they leave it and it still hasn't shut
+        // down, a new 30 seconds is said and counted, as often as they like.
+        let agentWarning: TimeInterval = 30
+        var agentAt = agentAfter + agentWarning - 15
+        var waitedForPerson = false
+        func personIsInIt() -> Bool { FocusLockManager.shared?.holdsKeyboard(for: configuration.id) == true }
         while true {
             switch manager.state {
             case .stopped:
@@ -228,23 +237,36 @@ final class VMSession: ObservableObject {
                 // before "has shut down".
                 guard case .stopping = manager.state else { continue }
                 if answers {
-                    agentAt = Date().timeIntervalSince(started) + 15
-                    Announcer.shared.announce("\(configuration.name) is still shutting down. It may be asking whether to save your work; enter it to answer. In 15 seconds Guest House makes it shut down, closing its apps without saving.", tone: .info)
+                    agentAt = Date().timeIntervalSince(started) + agentWarning
+                    Announcer.shared.announce("\(configuration.name) is still shutting down. It may be asking whether to save your work. In 30 seconds Guest House makes it shut down, closing its apps without saving. To answer it first, press Command-Shift-E to enter it: Guest House waits while you are in it.", tone: .info)
                 } else {
                     askedAgent = true
-                    Announcer.shared.announce("\(configuration.name) is still shutting down. It may be asking whether to save your work; enter it to answer. Guest House can't hurry it, as its agent isn't answering; if it doesn't finish, Force Stop ends it.", tone: .info)
+                    Announcer.shared.announce("\(configuration.name) is still shutting down. It may be asking whether to save your work; enter it to answer. Guest House can't hurry it, as Guest House's agent in it isn't answering; if it doesn't finish, Force Stop ends it.", tone: .info)
                 }
+            }
+            // The person is in the machine (W12): no count while they are.
+            if !askedAgent, warnedAboutAgent, personIsInIt() {
+                if !waitedForPerson {
+                    waitedForPerson = true
+                    AVMLog.write("VMSession: stopGracefully: the keyboard is in the machine; not hurrying it while it is")
+                }
+                agentAt = .infinity
+            } else if !askedAgent, waitedForPerson, agentAt == .infinity {
+                // Out of it again, and it is still shutting down.
+                agentAt = Date().timeIntervalSince(started) + agentWarning
+                AVMLog.write("VMSession: stopGracefully: the keyboard is back on the Mac; a new \(Int(agentWarning)) seconds")
+                Announcer.shared.announce("\(configuration.name) is still shutting down. In 30 seconds Guest House makes it shut down, closing its apps without saving. To have it wait, enter it again.", tone: .info)
             }
             if !askedAgent, Date().timeIntervalSince(started) >= agentAt {
                 askedAgent = true
                 if await manager.askGuestToShutDown() {
                     AVMLog.write("VMSession: stopGracefully: no shutdown after \(Int(agentAfter)) seconds; asked the guest agent")
-                    Announcer.shared.announce("\(configuration.name) hasn't shut down yet. Guest House is asking it again through its agent, which closes its open apps without saving.", tone: .info)
+                    Announcer.shared.announce("\(configuration.name) hasn't shut down yet. Guest House's agent in it is asking again now, which closes its open apps without saving.", tone: .info)
                 } else {
                     AVMLog.write("VMSession: stopGracefully: no shutdown after \(Int(agentAfter)) seconds, and no guest agent to ask")
                     // The promise was made (seventh audit): say it can't be kept.
                     if warnedAboutAgent, case .stopping = manager.state {
-                        Announcer.shared.announce("\(configuration.name)'s agent stopped answering, so Guest House can't hurry it. If it doesn't finish, Force Stop ends it.", tone: .info)
+                        Announcer.shared.announce("Guest House's agent in \(configuration.name) stopped answering, so Guest House can't hurry it. If it doesn't finish, Force Stop ends it.", tone: .info)
                     }
                 }
             }
@@ -271,8 +293,48 @@ final class VMSession: ObservableObject {
         manager.forceStopVM()
     }
 
-    func pause() async throws {
-        try await manager.pauseVM()
+    /// What a Pause came to, when the machine is paused at the end of it.
+    enum PauseOutcome {
+        /// This Pause paused it.
+        case paused
+        /// It was paused already: by another Pause, or by QEMU itself for a
+        /// disk error.
+        case alreadyPaused
+        /// Guest House had just paused it for the Mac's sleep, and now
+        /// leaves it paused when the Mac wakes.
+        case keptPausedAfterSleep
+
+        /// The line to say for it.
+        func words(machine: String) -> String {
+            switch self {
+            case .paused: return "\(machine) is paused."
+            case .alreadyPaused: return "\(machine) was already paused."
+            case .keptPausedAfterSleep: return "\(machine) was already paused for the Mac's sleep, and stays paused when the Mac wakes."
+            }
+        }
+    }
+
+    /// Pauses the machine. Returns only when it is paused; throws, with the
+    /// reason in the user's words, when it isn't.
+    /// 2026-12-09, review of the tenth audit's fixes: pauseVM's answer was
+    /// thrown away here, so the row and the menu said "is paused" when it
+    /// had answered false: of a machine a Shut Down had reached first,
+    /// which goes on shutting down; and of one Guest House had paused a
+    /// moment before for the Mac's sleep, which the wake then set running
+    /// again though the user had asked for a pause. The first is now a
+    /// refusal that says so. The second is made true: SleepCoordinator
+    /// forgets the machine, so it stays paused until the user resumes it.
+    @discardableResult
+    func pause() async throws -> PauseOutcome {
+        if try await manager.pauseVM() { return .paused }
+        switch manager.state {
+        case .paused:
+            return SleepCoordinator.shared.leavePausedAtWake(manager) ? .keptPausedAfterSleep : .alreadyPaused
+        case .stopping:
+            throw AVMError.refused("\(configuration.name) is shutting down.")
+        default:
+            throw AVMError.refused("\(configuration.name) isn't running.")
+        }
     }
 
     /// Saves the machine as it is and stops it; the next Start carries on
@@ -292,7 +354,18 @@ final class VMSession: ObservableObject {
             _ = try await manager.createRunningRestorePoint(label: label)
             Announcer.shared.announce("Restore point saved: \(label). It keeps open apps too.", tone: .success)
         } catch {
-            Announcer.shared.announce("The restore point was not saved. Reason: \(error.localizedDescription)", tone: .failure)
+            // 2026-12-09, review of the tenth audit's fixes: one next step,
+            // and space named only when space is the reason. "Next: free
+            // some space" followed every failure: a refusal with a next
+            // step of its own ("shut it down, then save one in its
+            // Settings") got a second, contradictory one, and a machine
+            // that only took too long was sent to free space.
+            let name = configuration.name
+            let full = AVMError.rawWords(of: error).lowercased().contains("no space left")
+            let next = full
+                ? "free some space on the drive \(name) is kept on, then try again."
+                : "try again. If it fails again, shut \(name) down, then save the restore point in its Settings, under Startup and Recovery."
+            Announcer.shared.announce("The restore point was not saved. Reason: \(reasonSentence(error, next: next))", tone: .failure)
         }
     }
 
@@ -328,8 +401,6 @@ final class VMSession: ObservableObject {
     // MARK: - Convenience
 
     var isRunning: Bool { vmState == .running }
-    var isPaused:  Bool { vmState == .paused  }
-    var isStopped: Bool { vmState == .stopped  }
     /// Up, whether running or paused (2026-10-30), as the dashboard and
     /// Command-Tab count it.
     var isRunningOrPaused: Bool { vmState == .running || vmState == .paused }

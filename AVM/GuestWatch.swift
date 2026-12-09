@@ -71,6 +71,7 @@ extension VMManager {
             var restartedReader = false
             var signedInChecks = 0
             var toldNoReader = false
+            var triedSavedSetup = false
             var lastUpdateCheck = Date()
             var agentLostAt: Date?
             var pointThisRun = false
@@ -125,7 +126,7 @@ extension VMManager {
                         if pointThisRun, agentLostAt != nil || restarted {
                             let away = agentLostAt.map { ", \(Int(Date().timeIntervalSince($0))) s after it stopped" } ?? ", restarted between two looks"
                             AVMLog.write("Guest House: GuestWatch — \(machine) answers again\(away)")
-                            Announcer.shared.announce("\(machine) is back after its restart. The restore point from before the updates is kept, in Settings, Startup and Recovery.", tone: .success)
+                            Announcer.shared.announce("\(machine) is back after its restart. The restore point from before the updates is kept, in its Settings, under Startup and Recovery.", tone: .success, routine: true)
                             pointThisRun = false
                         }
                         agentLostAt = nil
@@ -163,7 +164,8 @@ extension VMManager {
                             if ScreenChange.isStopScreen(lines), self.state == .running {
                                 toldStopScreen = true
                                 AVMLog.write("Guest House: GuestWatch — \(machine) stopped with an error, a blue screen")
-                                Announcer.shared.announce("\(machine) stopped with an error. On its screen: \(lines.joined(separator: ". "))", tone: .failure, logAs: "\(machine) stopped with an error")
+                                // A next step (2026-12-09, WCAG audit W4, 3.3.3).
+                                Announcer.shared.announce("\(machine) stopped with an error. On its screen: \(lines.joined(separator: ". ")). Next: press Command-Shift-R to reset it, or use Force Stop, then start it again.", tone: .failure, logAs: "\(machine) stopped with an error")
                             }
                         }
                     }
@@ -177,17 +179,43 @@ extension VMManager {
                         Announcer.shared.announce("\(machine) looks stuck: for \(Int(stuck.limit / 60)) minutes it hasn't answered Guest House, and its screen hasn't changed. Next: press Command-Shift-R to reset it, or wait if it's doing something long.\(configuration.usesWindows3D ? " 3D graphics is on, which is experimental in Windows. If this keeps happening, turn it off in its Settings." : "")", tone: .failure)
                     case .alive:
                         AVMLog.write("Guest House: GuestWatch — \(machine) is moving again")
-                        Announcer.shared.announce("\(machine) is moving again.", tone: .info)
+                        Announcer.shared.announce("\(machine) is moving again.", tone: .info, routine: true)
                     case .none: break
                     }
                 }
 
-                if installed, tick % 4 == 1, processes?.signedIn == true,
-                   VMStore.shared?.configurations.first(where: { $0.id == configuration.id })?.wantsSavedScreenReaderSetup == true,
-                   var stored = VMStore.shared?.configurations.first(where: { $0.id == configuration.id }) {
-                    stored.wantsSavedScreenReaderSetup = nil
-                    VMStore.shared?.save(stored)
-                    if self.hasSavedScreenReaderSetup { await self.applyScreenReaderSetup() }
+                // 2026-12-09, tenth audit #3.14: the note was cleared before
+                // the try, so a setup that didn't go in at the first sign-in
+                // (Windows not yet knowing who signed in, an agent that
+                // didn't answer) was never tried again. Now it is cleared
+                // once the setup is in; tried once a start, at up to three
+                // starts, and then left to the menu.
+                if installed, !triedSavedSetup, tick % 4 == 1, processes?.signedIn == true,
+                   VMStore.shared?.configurations.first(where: { $0.id == configuration.id })?.wantsSavedScreenReaderSetup == true {
+                    triedSavedSetup = true
+                    let triesKey = "AVMSavedScreenReaderSetupTries-" + configuration.id.uuidString
+                    func noLongerWanted() {
+                        UserDefaults.standard.removeObject(forKey: triesKey)
+                        guard var stored = VMStore.shared?.configurations.first(where: { $0.id == configuration.id }) else { return }
+                        stored.wantsSavedScreenReaderSetup = nil
+                        VMStore.shared?.save(stored)
+                    }
+                    if !self.hasSavedScreenReaderSetup {
+                        noLongerWanted()
+                    } else if await self.applyScreenReaderSetup() {
+                        noLongerWanted()
+                    } else {
+                        // Apply has said why.
+                        let tries = UserDefaults.standard.integer(forKey: triesKey) + 1
+                        if tries >= 3 {
+                            noLongerWanted()
+                            AVMLog.write("Guest House: GuestWatch — the saved screen reader setup didn't go into \(machine) at three starts; left to the menu")
+                            Announcer.shared.announce("Guest House has tried at three starts to put your saved screen reader setup in \(machine), and won't try again by itself. Next: when you're signed in to \(machine), choose Virtual Machine, Apply Saved Screen Reader Setup.", tone: .info)
+                        } else {
+                            UserDefaults.standard.set(tries, forKey: triesKey)
+                            Announcer.shared.announce("Guest House tries again the next time \(machine) starts and you sign in. To do it now, choose Virtual Machine, Apply Saved Screen Reader Setup.", tone: .info)
+                        }
+                    }
                 }
 
                 // A screen reader that stopped.
@@ -275,12 +303,12 @@ extension VMManager {
                     case .taken: pointThisRun = true
                     case .devicesSent where !toldDevices:
                         toldDevices = true
-                        Announcer.shared.announce("Updates are waiting in \(machine). Guest House takes a restore point before updates, but not while devices are sent to it: they'd have to come back to the Mac. To take one yourself, use Restore Points in Settings.", tone: .info)
+                        Announcer.shared.announce("Updates are waiting in \(machine). Guest House saves a restore point before updates, but not while devices are sent to it: they'd have to come back to the Mac. To save one yourself, use Restore Points in its Settings, under Startup and Recovery.", tone: .info)
                     // Said once a run (2026-11-09, fifth audit #8): only
                     // logged, the user believed the updates were covered.
                     case .failed(let why) where !toldNoPoint:
                         toldNoPoint = true
-                        Announcer.shared.announce("Updates are waiting in \(machine), and Guest House couldn't take a restore point first. Reason: \(why) Next: free some space if that's the reason, or take one yourself in Restore Points in Settings.", tone: .failure)
+                        Announcer.shared.announce("Updates are waiting in \(machine), and Guest House couldn't save a restore point first. Reason: \(why) Next: free some space if that's the reason, or save one yourself in Restore Points in its Settings, under Startup and Recovery.", tone: .failure)
                     default: break
                     }
                 }
@@ -289,7 +317,7 @@ extension VMManager {
                 if pointThisRun, !toldNoComeBack, let lost = agentLostAt, Date().timeIntervalSince(lost) > 1200 {
                     toldNoComeBack = true
                     AVMLog.write("Guest House: GuestWatch — \(machine) hasn't answered for 20 minutes since the restore point before updates")
-                    Announcer.shared.announce("\(machine) hasn't come back for 20 minutes since its updates began. If it doesn't start, stop it and go back to the restore point from before the updates: in its Settings, Startup and Recovery, Restore Points.", tone: .failure)
+                    Announcer.shared.announce("\(machine) hasn't come back for 20 minutes since its updates began. Next: if it doesn't start, shut it down, or use Force Stop if it doesn't shut down. Then go back to the restore point from before the updates: in its Settings, under Startup and Recovery, Restore Points.", tone: .failure)
                 }
             }
         }
@@ -412,7 +440,11 @@ extension VMManager {
                 limit: .seconds(180))) ?? "0"
         } else {
             count = (try? await agentRun("/bin/sh", ["-c",
-                "if command -v apt >/dev/null; then apt list --upgradable 2>/dev/null | grep -c upgradable; elif command -v dnf >/dev/null; then dnf -q check-update 2>/dev/null | grep -c '^[A-Za-z0-9]'; elif command -v zypper >/dev/null; then zypper -q lu 2>/dev/null | grep -c '^v '; else echo 0; fi"],
+                // In English (2026-12-09, tenth audit #3.9): apt's
+                // "upgradable" is a translated word, so a machine switched
+                // to another language counted none, and no restore point
+                // was taken before its updates.
+                "if command -v apt >/dev/null; then LC_ALL=C apt list --upgradable 2>/dev/null | grep -c upgradable; elif command -v dnf >/dev/null; then LC_ALL=C dnf -q check-update 2>/dev/null | grep -c '^[A-Za-z0-9]'; elif command -v zypper >/dev/null; then LC_ALL=C zypper -q lu 2>/dev/null | grep -c '^v '; else echo 0; fi"],
                 limit: .seconds(180))) ?? "0"
         }
         guard let waiting = Int(count.trimmingCharacters(in: .whitespacesAndNewlines).split(whereSeparator: \.isNewline).last ?? ""), waiting > 0 else {
@@ -430,7 +462,7 @@ extension VMManager {
                 try? await deleteRunningRestorePoint(old, runtimeDir: runtimeDir)
             }
             AVMLog.write("Guest House: GuestWatch — restore point before \(waiting) update(s) taken")
-            Announcer.shared.announce("\(waiting == 1 ? "An update is" : "\(waiting) updates are") waiting in \(configuration.name), so Guest House took a restore point first. If the updates cause trouble, go back to it in Settings, Startup and Recovery.", tone: .info)
+            Announcer.shared.announce("\(waiting == 1 ? "An update is" : "\(waiting) updates are") waiting in \(configuration.name), so Guest House saved a restore point first. If the updates cause trouble, go back to it in its Settings, under Startup and Recovery.", tone: .info, routine: true)
             return .taken
         } catch {
             AVMLog.write("Guest House: GuestWatch — restore point before updates failed: \(error.localizedDescription)")

@@ -30,7 +30,24 @@ struct MacSetupView: View {
     @State private var fullName = NSFullUserName()
     @State private var password = ""
     @State private var voiceOver = true
+    // 2026-12-09, WCAG audit F20 (3.3.1, 3.3.6): the password could not be
+    // seen, and was typed once.
+    @State private var showPassword = false
+    // F7 (4.1.3, 3.3.1): what Create last refused, shown above the buttons.
+    // It was only spoken.
+    @State private var shownStatus: StatusLine.Message?
     @FocusState private var nameFocused: Bool
+
+    // F4 (3.3.2): the rules Create checks, shown under each field and said
+    // in its hint. They were learned only from the refusal.
+    private let fullNameRule = "Guest House types this into macOS's setup, so it takes accents off, and letters of other alphabets can't be used."
+    private let passwordRule = "At least 4 characters. Plain letters, numbers and symbols only, because Guest House types it into macOS's setup."
+
+    /// Said once, and shown above the buttons (F7).
+    private func say(_ message: String, _ tone: Announcer.Tone, shown: String? = nil) {
+        shownStatus = StatusLine.Message(shown ?? message, tone)
+        Announcer.shared.announce(message, tone: tone)
+    }
 
     private let maxCores = max(2, ProcessInfo.processInfo.processorCount / 2)
     private let maxMemoryGB = max(4, Int(ProcessInfo.processInfo.physicalMemory >> 30) / 2)
@@ -39,12 +56,15 @@ struct MacSetupView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text("New macOS Virtual Machine")
-                    .font(.title)
+                    .font(TextSize.font(.title))
                     .accessibilityAddTraits(.isHeader)
-                Text("macOS runs on Apple's own virtualization. Guest House gets macOS from Apple and installs it, saying how far it has got. macOS's Setup Assistant then runs the first time you start the machine, and offers VoiceOver itself: give macOS the keyboard, wait about a minute on its first screen, and press Escape when it speaks. macOS keeps VoiceOver on after that. To use VoiceOver inside the machine, turn your Mac's VoiceOver off with Command-F5 while you work there.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                // 2026-12-09, WCAG audit F1 and F11 (1.4.3, 1.4.6, 1.4.8): the
+                // explanations in this file are callout size in the primary
+                // colour, at most 80 characters wide (explanation()); they
+                // were caption size in grey. W6 (3.2.4): "enter macOS", the
+                // name the Virtual Machines list uses.
+                Text("macOS runs with Apple's own software for virtual machines. Guest House gets macOS from Apple and installs it, saying how far it has got. macOS's Setup Assistant then runs the first time you start the machine, and offers VoiceOver itself: enter macOS, wait about a minute on its first screen, and press Escape when it speaks. macOS keeps VoiceOver on after that. To use VoiceOver inside the machine, turn your Mac's VoiceOver off with Command-F5 while you work there.")
+                    .explanation()
 
                 TextField("Virtual machine name", text: $name)
                     .textFieldStyle(.roundedBorder)
@@ -67,7 +87,7 @@ struct MacSetupView: View {
                     Text("Disk: \(diskSizeGB) GB").accessibilityLabel("Disk: \(diskSizeGB) gigabytes")
                 }
                 .accessibilityLabel("Disk size in gigabytes")
-                .accessibilityHint("The disk file takes only the space macOS uses, up to this size.")
+                .hintAndHelp("The disk file takes only the space macOS uses, up to this size.")
 
                 // The radio group is named by its own title (2026-10-26,
                 // accessibility audit): an accessibilityLabel repeating it
@@ -77,31 +97,52 @@ struct MacSetupView: View {
                     .accessibilityHidden(true)
                 Picker("Where macOS comes from", selection: $useIPSW) {
                     Text("Download the newest macOS this Mac supports, from Apple").tag(false)
-                    Text("Use a macOS installer file (IPSW) I have").tag(true)
+                    // F19 (3.1.4): what the file is, not its abbreviation.
+                    Text("Use a macOS installer file I have (its name ends in .ipsw)").tag(true)
                 }
                 .choicePopUp("Opens the choices for where macOS comes from.")
                 if useIPSW {
                     HStack {
-                        Button("Choose IPSW File…") { chooseIPSW() }
+                        Button("Choose Installer File…") { chooseIPSW() }
                         Text(ipsw?.lastPathComponent ?? "No file chosen")
                     }
                 }
 
                 if MacAutoSetup.isAvailable {
                     Toggle("Set up macOS for me", isOn: $autoSetup)
-                        .accessibilityHint("Guest House goes through Setup Assistant at the first start, makes your account and signs in, with no screens to get through")
+                        .hintAndHelp("Guest House goes through Setup Assistant at the first start, makes your account and signs in, with no screens to get through")
                     if autoSetup {
+                        // F14 (1.3.5): the name field says what it holds.
+                        // 2026-12-09, review of the tenth audit's fixes: the
+                        // password fields have no text content type, on
+                        // purpose. With .password, macOS's Password AutoFill
+                        // offered the user's real passwords for, and offered
+                        // to save, an account that lives only in the
+                        // machine, and its pop-up took VoiceOver's focus
+                        // from the field. 1.3.5 is answered for them by
+                        // each field's name.
                         TextField("Your full name", text: $fullName)
                             .textFieldStyle(.roundedBorder)
+                            .personNameContentType()
                             .accessibilityLabel("Your full name")
-                        SecureField("Password for the macOS account", text: $password)
-                            .textFieldStyle(.roundedBorder)
-                            .accessibilityLabel("Password for the macOS account")
+                            .accessibilityHint(fullNameRule)
+                        FieldRule(fullNameRule)
+                        if showPassword {
+                            TextField("Password for the macOS account", text: $password)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityLabel("Password for the macOS account, shown")
+                                .accessibilityHint(passwordRule)
+                        } else {
+                            SecureField("Password for the macOS account", text: $password)
+                                .textFieldStyle(.roundedBorder)
+                                .accessibilityLabel("Password for the macOS account")
+                                .accessibilityHint(passwordRule)
+                        }
+                        FieldRule(passwordRule)
+                        Toggle("Show the password", isOn: $showPassword)
                         Toggle("Turn on VoiceOver in macOS", isOn: $voiceOver)
                         Text("Account name: \(MacSetupAnswers.accountName(for: fullName)). Guest House skips the optional steps: no Apple Account, Siri, Screen Time or location; you can turn any of them on later in System Settings. The password is kept in the machine's folder, readable only by you, until setup ends.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                            .explanation()
                     }
                 }
 
@@ -109,6 +150,9 @@ struct MacSetupView: View {
                     Text(progress)
                         .accessibilityAddTraits(.updatesFrequently)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+                if let shownStatus {
+                    StatusLine(shownStatus)
                 }
 
                 HStack {
@@ -121,9 +165,7 @@ struct MacSetupView: View {
                 }
                 if working {
                     Text("Keep this window open. The download is large (26 GB for macOS 27) and is kept for your next macOS machine; the install itself takes a few minutes. Guest House speaks each step.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .explanation()
                 }
             }
             .padding(28)
@@ -140,24 +182,28 @@ struct MacSetupView: View {
         panel.message = "Choose a macOS installer file (.ipsw)."
         if panel.runModal() == .OK, let url = panel.url {
             ipsw = url
-            Announcer.shared.announce("\(url.lastPathComponent) chosen.", tone: .info)
+            // 2026-12-09, WCAG audit W9 (3.1.6): a file name such as
+            // UniversalMac_27.0_25A123_Restore.ipsw isn't read out; it is
+            // shown beside the button.
+            Announcer.shared.announce("The macOS installer file is chosen.", tone: .info)
         }
     }
 
     private func create() {
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else {
-            Announcer.shared.announce("Please enter a name for the virtual machine.", tone: .info)
+            say("Please enter a name for the virtual machine.", .info)
             return
         }
         if useIPSW && ipsw?.pathExtension.lowercased() != "ipsw" {
-            Announcer.shared.announce("Please choose a macOS installer file ending in .ipsw, or choose to download macOS from Apple.", tone: .info)
+            say("Please choose a macOS installer file, one whose name ends in dot I P S W, or choose to download macOS from Apple.", .info,
+                shown: "Please choose a macOS installer file, one whose name ends in .ipsw, or choose to download macOS from Apple.")
             return
         }
         // Names stay different (2026-10-28, fourth audit): a second machine
         // left as "macOS" read the same as the first everywhere.
         if vmStore.configurations.contains(where: { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            Announcer.shared.announce("A virtual machine called \(trimmed) already exists. Choose a different name.", tone: .info)
+            say("A virtual machine called \(trimmed) already exists. Choose a different name.", .info)
             return
         }
         // Room for the download and the disk, with 20 GB to spare, as the
@@ -170,12 +216,12 @@ struct MacSetupView: View {
         let freeGB = ((try? support.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
             .volumeAvailableCapacityForImportantUsage).map { Int($0 / 1_000_000_000) }
         if let freeGB, freeGB < diskSizeGB + downloadGB + 20 {
-            Announcer.shared.announce("There isn't room on this Mac: \(downloadGB > 0 ? "the macOS download needs about \(downloadGB) gigabytes and " : "")the disk can grow to \(diskSizeGB), with 20 to spare, and \(freeGB) gigabytes are free. Free some space, or choose a smaller disk.", tone: .failure)
+            say("There isn't room on this Mac: \(downloadGB > 0 ? "the macOS download needs about \(downloadGB) gigabytes and " : "")the disk can grow to \(diskSizeGB), with 20 to spare, and \(freeGB) gigabytes are free. Free some space, or choose a smaller disk.", .failure)
             return
         }
         if autoSetup {
             guard !fullName.trimmingCharacters(in: .whitespaces).isEmpty, password.count >= 4 else {
-                Announcer.shared.announce("To set macOS up for you, Guest House needs your full name and a password of at least 4 characters. Or turn off Set up macOS for me.", tone: .info)
+                say("To set macOS up for you, Guest House needs your full name and a password of at least 4 characters. Or turn off Set up macOS for me.", .info)
                 return
             }
         }
@@ -184,12 +230,12 @@ struct MacSetupView: View {
         // name; a password stays exactly what the user knows, or isn't used.
         if autoSetup {
             guard password.canBeConverted(to: .ascii) else {
-                Announcer.shared.announce("Guest House can only type plain letters, numbers and symbols into macOS's setup, and your password has other characters. Next: choose a password without them, or turn off Set up macOS for me.", tone: .failure)
+                say("Guest House can only type plain letters, numbers and symbols into macOS's setup, and your password has other characters. Next: choose a password without them, or turn off Set up macOS for me.", .failure)
                 return
             }
             fullName = fullName.applyingTransform(.stripDiacritics, reverse: false) ?? fullName
             guard fullName.canBeConverted(to: .ascii) else {
-                Announcer.shared.announce("Guest House can only type plain letters into macOS's setup, and your full name has other characters. Next: write it with plain letters, or turn off Set up macOS for me.", tone: .failure)
+                say("Guest House can only type plain letters into macOS's setup, and your full name has other characters. Next: write it with plain letters, or turn off Set up macOS for me.", .failure)
                 return
             }
         }
@@ -202,11 +248,12 @@ struct MacSetupView: View {
             folder = try config.directoryURL()
         } catch {
             // Said (2026-10-29, seventh audit): Create did nothing, silently.
-            Announcer.shared.announce("Guest House can't make a folder for \(trimmed). Reason: \(error.localizedDescription)", tone: .failure)
+            say("Guest House can't make a folder for \(trimmed). Reason: \(reasonSentence(error, next: "choose Help, then Report a Problem."))", .failure)
             return
         }
         config.diskImagePath = MacGuestFiles(folder: folder).disk.path
         config.macVoiceOverOffered = false
+        shownStatus = nil
         working = true
         let installer = MacInstaller()
         installer.onProgress = { progress = $0 }
@@ -220,13 +267,17 @@ struct MacSetupView: View {
                                           files: MacGuestFiles(folder: folder))
                 }
                 vmStore.save(config)
-                Announcer.shared.announce("\(trimmed) is ready. Choose Start on the dashboard; macOS's Setup Assistant runs first.", tone: .success)
+                // W6 (3.2.4): the main window's one name; it said "the dashboard".
+                Announcer.shared.announce("\(trimmed) is ready. Choose Start in the Virtual Machines list; macOS's Setup Assistant runs first.", tone: .success)
                 working = false
                 dismiss()
             } catch {
                 try? FileManager.default.removeItem(at: folder)
-                progress = "Not made. Reason: \(error.localizedDescription)"
-                Announcer.shared.announce("The macOS machine was not made. Reason: \(error.localizedDescription)", tone: .failure)
+                // W4 (3.3.3): with what to do next. Shown in the progress
+                // line, so said only.
+                let why = reasonSentence(error, next: "check your internet connection and free space, then try again.")
+                progress = "Error: The macOS machine was not made. Reason: \(why)"
+                Announcer.shared.announce("The macOS machine was not made. Reason: \(why)", tone: .failure)
                 working = false
             }
         }
@@ -259,7 +310,10 @@ struct MacSettingsView: View {
     @State private var connectedDisplays: [MachineDisplays.Display] = []
     @State private var restorePoints: [MacRestorePoint] = []
     @State private var newPointName = ""
-    @State private var restoreMessage: String?
+    // 2026-12-09, WCAG audit F7 (4.1.3, 3.3.1): what was last said, shown
+    // above the buttons in every category. It was shown under the restore
+    // points only, and Save's refusals were only spoken.
+    @State private var shownStatus: StatusLine.Message?
 
     private var files: MacGuestFiles? {
         (try? configuration.directoryURL()).map { MacGuestFiles(folder: $0) }
@@ -274,6 +328,13 @@ struct MacSettingsView: View {
     /// Asked at the moment of acting, not when the sheet opened (2026-10-26,
     /// code audit): the machine can start while Settings is open, and a
     /// restore under a running machine swaps its disk from under it.
+    /// MachineArchiveController's refusesWhileBusy, shown as well as said.
+    private func refusedWhileBusy() -> Bool {
+        guard let busy = MachineArchiveController.shared.busyMessage(for: configuration) else { return false }
+        say(busy, .failure)
+        return true
+    }
+
     private func refusedWhileRunningOrSaved() -> Bool {
         if MacGuestRunner.shared.runningID == configuration.id {
             say("Shut \(configuration.name) down first.", .failure)
@@ -303,12 +364,11 @@ struct MacSettingsView: View {
             ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 Text(category.title)
-                    .font(.title2)
+                    .font(TextSize.font(.title2))
                     .accessibilityLabel("Settings for \(configuration.name): \(category.title)")
                     .accessibilityAddTraits(.isHeader)
                 if isRunning || MacGuestRunner.shared.runningID == configuration.id {
                     Text("Shut \(configuration.name) down to change its settings.")
-                        .foregroundStyle(.secondary)
                 }
                 switch category {
                 case .general:
@@ -330,12 +390,18 @@ struct MacSettingsView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             }
             Divider()
-            HStack {
-                Button("Close") { dismiss() }
-                    .keyboardShortcut(.escape, modifiers: [])
-                Button("Save Settings") { save() }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(isRunning || MacGuestRunner.shared.runningID == configuration.id)
+            VStack(spacing: 8) {
+                if let shownStatus {
+                    StatusLine(shownStatus)
+                        .padding(.horizontal, 28)
+                }
+                HStack {
+                    Button("Close") { dismiss() }
+                        .keyboardShortcut(.escape, modifiers: [])
+                    Button("Save Settings") { save() }
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(isRunning || MacGuestRunner.shared.runningID == configuration.id)
+                }
             }
             .padding(.vertical, 14)
         }
@@ -382,7 +448,7 @@ struct MacSettingsView: View {
     @ViewBuilder
     private var sharedFolderSection: some View {
         Text("Shared Folder")
-            .font(.headline)
+            .font(TextSize.font(.headline))
             .accessibilityAddTraits(.isHeader)
         Text(sharedFolderPath.map { "Sharing: \(($0 as NSString).abbreviatingWithTildeInPath)" } ?? "No folder is shared.")
         HStack {
@@ -397,45 +463,40 @@ struct MacSettingsView: View {
         Text(shareClipboard
              ? "It appears in the machine's Finder in Locations, My Shared Files, under its own name."
              : "It appears in the machine's Finder as My Shared Files, in Locations.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .explanation()
     }
 
     /// Template.
     @ViewBuilder
     private var templateSection: some View {
         Text("Template")
-            .font(.headline)
+            .font(TextSize.font(.headline))
             .accessibilityAddTraits(.isHeader)
         Toggle("Use as a template", isOn: $isTemplate)
         Text("When on, \(configuration.name) stays as it is, and its row makes new machines from it instead of starting it.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .explanation()
     }
 
     /// Microphone.
     @ViewBuilder
     private var microphoneSection: some View {
         Text("Microphone")
-            .font(.headline)
+            .font(TextSize.font(.headline))
             .accessibilityAddTraits(.isHeader)
         Toggle("Let \(configuration.name) use your Mac's microphone", isOn: $shareMicrophone)
         Text("For dictation, calls and recordings in macOS. macOS asks once for permission. Takes effect at the next Start.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
+            .explanation()
     }
 
     /// Clipboard.
     @ViewBuilder
     private var clipboardSection: some View {
         Text("Clipboard")
-            .font(.headline)
+            .font(TextSize.font(.headline))
             .accessibilityAddTraits(.isHeader)
         Toggle("Share the clipboard with \(configuration.name)", isOn: $shareClipboard)
         Text("Text copied on the Mac can be pasted in macOS, and the other way round. Once, in macOS: open Finder, Locations, My Shared Files, AVM Clipboard, and open Install Clipboard Sharing. Takes effect at the next Start.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            .explanation()
     }
 
     /// In Command-Tab (2026-10-30).
@@ -443,14 +504,12 @@ struct MacSettingsView: View {
     private var commandTabSection: some View {
         // In Command-Tab (2026-10-30, WindowsApps.syncMachines).
         Text("Command-Tab")
-            .font(.headline)
+            .font(TextSize.font(.headline))
             .accessibilityAddTraits(.isHeader)
         Toggle("This machine in Command-Tab", isOn: $inCommandTab)
-            .accessibilityHint("While it runs, it's in your Mac's Command-Tab list under its own name. Switching to it puts your keyboard in it.")
+            .hintAndHelp("While it runs, it's in your Mac's Command-Tab list under its own name. Switching to it puts your keyboard in it.")
         Text("While it runs, the machine is an app in Command-Tab, and in the Dock, named for it. Switch to it and your keyboard goes straight in.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            .explanation()
     }
 
     /// The monitor (2026-10-28, MachineDisplays.swift).
@@ -458,7 +517,7 @@ struct MacSettingsView: View {
     private var monitorSection: some View {
         // Display (2026-10-28, MachineDisplays.swift)
         Text("Monitor")
-            .font(.headline)
+            .font(TextSize.font(.headline))
             .accessibilityAddTraits(.isHeader)
         Picker("Monitor", selection: $displayID) {
             Text("Wherever Guest House puts it").tag(String?.none)
@@ -476,9 +535,7 @@ struct MacSettingsView: View {
             }
         }
         Text("The monitor the macOS window always opens on, filling it. If it isn't connected, the window opens on another one. Takes effect at the next Start.")
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .fixedSize(horizontal: false, vertical: true)
+            .explanation()
     }
 
     // MARK: Restore points (2026-10-26)
@@ -486,27 +543,30 @@ struct MacSettingsView: View {
     private var restorePointsSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Restore Points")
-                .font(.headline)
+                .font(TextSize.font(.headline))
                 .accessibilityAddTraits(.isHeader)
+            // 2026-12-09, WCAG audit W6 (3.2.4): a restore point is "saved",
+            // the verb of Save a Restore Point in the Virtual Machines list;
+            // this section said "take" and "taken".
             Text(running
-                 ? "Shut \(configuration.name) down to take or use a restore point."
-                 : "A restore point keeps \(configuration.name)'s disk as it is now. Taking one is instant and uses space only for what changes afterwards.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+                 ? "Shut \(configuration.name) down to save or use a restore point."
+                 : "A restore point keeps \(configuration.name)'s disk as it is now. Saving one is instant and uses space only for what changes afterwards.")
+                .explanation()
             HStack {
                 TextField("Name for a new restore point", text: $newPointName)
                     .textFieldStyle(.roundedBorder)
                     .accessibilityLabel("Name for a new restore point")
-                Button("Take Restore Point") { takePoint() }
+                // No "…": it asks nothing more; the name is the field beside it.
+                Button("Save a Restore Point") { takePoint() }
                     .disabled(running)
             }
             if restorePoints.isEmpty {
                 Text("No restore points yet.")
             }
             ForEach(restorePoints) { point in
+                let title = "\(point.name), \(point.date.formatted(date: .abbreviated, time: .shortened))"
                 HStack {
-                    Text("\(point.name), \(point.date.formatted(date: .abbreviated, time: .shortened))")
+                    Text(title)
                     Spacer()
                     Button("Restore") { restore(point) }
                         .disabled(running)
@@ -515,11 +575,8 @@ struct MacSettingsView: View {
                         .accessibilityLabel("Delete \(point.name)")
                 }
                 .accessibilityElement(children: .contain)
-            }
-            if let restoreMessage {
-                Text(restoreMessage)
-                    .accessibilityAddTraits(.updatesFrequently)
-                    .fixedSize(horizontal: false, vertical: true)
+                // F12 (1.3.1): the group has a name.
+                .accessibilityLabel("Restore point: \(title)")
             }
         }
     }
@@ -528,14 +585,16 @@ struct MacSettingsView: View {
         restorePoints = files.map(MacRestorePoints.list) ?? []
     }
 
+    /// Said once, and shown above the buttons (F7). The text is not marked
+    /// as updating often: VoiceOver would say it a second time.
     private func say(_ message: String, _ tone: Announcer.Tone) {
-        restoreMessage = message
+        shownStatus = StatusLine.Message(message, tone)
         Announcer.shared.announce(message, tone: tone)
     }
 
     private func takePoint() {
         // Not while its files are being copied (2026-10-29, sixth audit).
-        if MachineArchiveController.shared.refusesWhileBusy(configuration) { return }
+        if refusedWhileBusy() { return }
         guard let files, !refusedWhileRunningOrSaved() else { return }
         let trimmed = newPointName.trimmingCharacters(in: .whitespaces)
         let name = trimmed.isEmpty ? "Restore point" : trimmed
@@ -543,18 +602,18 @@ struct MacSettingsView: View {
             try MacRestorePoints.take(files, name: name)
             newPointName = ""
             reloadPoints()
-            say("Restore point \(name) taken.", .success)
+            say("Restore point saved: \(name).", .success)
         } catch {
-            say("The restore point wasn't taken. Reason: \(error.localizedDescription)", .failure)
+            say("The restore point wasn't saved. Reason: \(reasonSentence(error, next: "free some space, then try again."))", .failure)
         }
     }
 
     private func restore(_ point: MacRestorePoint) {
-        if MachineArchiveController.shared.refusesWhileBusy(configuration) { return }
+        if refusedWhileBusy() { return }
         guard let files, !refusedWhileRunningOrSaved() else { return }
         let alert = NSAlert()
         alert.messageText = "Put \(configuration.name) back to \(point.name)?"
-        alert.informativeText = "Everything done in \(configuration.name) since then is lost, unless you take a restore point of it first. The restore point itself is kept."
+        alert.informativeText = "Everything done in \(configuration.name) since then is lost, unless you save a restore point of it first. The restore point itself is kept."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Restore")
         // Checked again after the question (2026-10-29, sixth audit): a
@@ -564,12 +623,12 @@ struct MacSettingsView: View {
             try MacRestorePoints.restore(point, into: files)
             say("\(configuration.name) is back to \(point.name).", .success)
         } catch {
-            say("\(configuration.name) wasn't restored. Reason: \(error.localizedDescription)", .failure)
+            say("\(configuration.name) wasn't restored. Reason: \(reasonSentence(error, next: "try again; if it fails again, choose Help, then Report a Problem."))", .failure)
         }
     }
 
     private func delete(_ point: MacRestorePoint) {
-        if MachineArchiveController.shared.refusesWhileBusy(configuration) { return }
+        if refusedWhileBusy() { return }
         let alert = NSAlert()
         alert.messageText = "Delete the restore point \(point.name)?"
         alert.informativeText = "\(configuration.name) itself isn't changed; you just can't go back to this point afterwards."
@@ -581,7 +640,7 @@ struct MacSettingsView: View {
             reloadPoints()
             say("Restore point \(point.name) deleted.", .success)
         } catch {
-            say("The restore point wasn't deleted. Reason: \(error.localizedDescription)", .failure)
+            say("The restore point wasn't deleted. Reason: \(reasonSentence(error, next: "try again; if it fails again, choose Help, then Report a Problem."))", .failure)
         }
     }
 
@@ -599,25 +658,25 @@ struct MacSettingsView: View {
 
     private func save() {
         guard MacGuestRunner.shared.runningID != configuration.id else {
-            Announcer.shared.announce("Shut \(configuration.name) down to change its settings.", tone: .failure)
+            say("Shut \(configuration.name) down to change its settings.", .failure)
             return
         }
         // Names, as the other Settings check them (2026-10-28, fifth audit):
         // an empty one was kept silently, a duplicate saved.
         let trimmed = name.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else {
-            Announcer.shared.announce("The virtual machine's name can't be empty. Type a name, then save again.", tone: .failure)
+            say("The virtual machine's name can't be empty. Type a name, then save again.", .failure)
             return
         }
         if vmStore.configurations.contains(where: { $0.id != configuration.id && $0.name.caseInsensitiveCompare(trimmed) == .orderedSame }) {
-            Announcer.shared.announce("Another virtual machine is already called \(trimmed). Choose a different name, then save again.", tone: .failure)
+            say("Another virtual machine is already called \(trimmed). Choose a different name, then save again.", .failure)
             return
         }
         // Not a template while saved (2026-10-29, sixth audit): a template
         // can't start, and a saved machine can't be copied until it has,
         // so New Machine from Template sent the user round in a circle.
         if isTemplate, !configuration.isATemplate, saved {
-            Announcer.shared.announce("\(configuration.name) is saved with its apps open, so it can't be a template yet. Next: start it, shut it down, then make it a template.", tone: .failure)
+            say("\(configuration.name) is saved with its apps open, so it can't be a template yet. Next: start it, shut it down, then make it a template.", .failure)
             return
         }
         // A saved machine resumes only on the configuration it was saved

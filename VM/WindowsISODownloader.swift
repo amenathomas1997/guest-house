@@ -96,7 +96,7 @@ final class WindowsISODownloader: ObservableObject {
         // the download to Downloads was followed fine.
         if unreadable.contains(where: { $0.standardizedFileURL == folder.standardizedFileURL }) {
             let name = folder.lastPathComponent
-            Announcer.shared.announce("Guest House can't look in your \(name) folder, so it can't follow the download there. Next: in System Settings, Privacy and Security, Files and Folders, allow Guest House to see \(name), or choose the ISO yourself once it has downloaded.", tone: .failure)
+            Announcer.shared.announce("Guest House can't look in your \(name) folder, so it can't follow the download there. Next: in System Settings, Privacy and Security, Files and Folders, allow Guest House to see \(name), or choose the installer file yourself once it has downloaded.", tone: .failure)
         }
         snapshotExisting()
         lastSpokenGB = 0
@@ -282,7 +282,7 @@ final class WindowsISODownloader: ObservableObject {
         let gb = Int(size / 1_000_000_000)
         if gb > lastSpokenGB {
             lastSpokenGB = gb
-            Announcer.shared.announce(spokenProgress, tone: .info)
+            Announcer.shared.announce(spokenProgress, tone: .info, progress: true)
         }
     }
 
@@ -299,7 +299,7 @@ final class WindowsISODownloader: ObservableObject {
                 defer { try? handle.close() }
                 try handle.seek(toOffset: 32769)
                 guard handle.readData(ofLength: 5) == Data("CD001".utf8) else {
-                    throw AssistantError("\(iso.lastPathComponent) is not an ISO disc image. Next: download it again from Microsoft's page.")
+                    throw AssistantError("The file that downloaded is not an installer disc image (ISO). Next: download it again from Microsoft's page.")
                 }
                 try handle.seek(toOffset: 0)
                 var hasher = SHA256()
@@ -310,14 +310,14 @@ final class WindowsISODownloader: ObservableObject {
                 }
                 let digest = hasher.finalize().map { String(format: "%02X", $0) }.joined()
                 if let language = hashes.first(where: { $0.value == digest })?.key {
-                    return ("It matches Microsoft's published checksum for the \(language) download.",
+                    return ("It matches the checksum Microsoft publishes for the \(language) download, so it arrived unchanged.",
                             "ISOAssistant: SHA-256 matches the published \(language) value")
                 }
                 if hashes.isEmpty {
-                    return ("Guest House couldn't read Microsoft's checksum list, so it only checked that the file reads as an ISO. If the download was cut short, the machine's first start says so.",
+                    return ("Guest House couldn't read Microsoft's list of checksums, the numbers that show a file arrived unchanged, so it only checked that the file reads as an installer disc image. If the download was cut short, the machine's first start says so.",
                             "ISOAssistant: no published hashes; ISO signature checked; SHA-256 \(digest)")
                 }
-                return ("It reads as an ISO, but it doesn't match a checksum on Microsoft's page. That can happen just after Microsoft updates the download, or it may be a different file. When the machine first starts, Guest House checks that it is a Windows 11 for ARM installer.",
+                return ("It reads as an installer disc image, but it doesn't match any checksum on Microsoft's page, so Guest House can't tell that it arrived unchanged. That can happen just after Microsoft updates the download, or it may be a different file. When the machine first starts, Guest House checks that it is a Windows 11 for ARM installer.",
                         "ISOAssistant: SHA-256 \(digest) matches no published value")
             }.value
             AVMLog.write(logLine)
@@ -334,18 +334,22 @@ final class WindowsISODownloader: ObservableObject {
             // the user (2026-11-01 audit): it may be a damaged download.
             let mismatch = !verified && !verdict.hasPrefix("Guest House couldn't read")
             if mismatch {
-                Announcer.shared.announce("\(iso.lastPathComponent) finished. \(verdict) Guest House didn't choose it. If you trust it, choose Use This Installer.", tone: .failure)
+                // 2026-12-09, WCAG audit W9 (3.1.6): "the Windows installer", not
+                // a file name such as Win11_25H2_English_Arm64.iso, in what is said;
+                // the window shows the name.
+                Announcer.shared.announce("The Windows installer finished downloading. \(verdict) Guest House didn't choose it. Next: if you trust it, choose Use This Installer; if not, download it again.", tone: .failure)
             } else if inBackground, let onReady {
                 onReady(iso)
-                Announcer.shared.announce("\(iso.lastPathComponent) is ready. \(verdict) Guest House chose it as the installer; choose Create Virtual Machine when you're ready.", tone: verified ? .success : .info)
+                Announcer.shared.announce("The Windows installer is ready. \(verdict) Guest House chose it as the installer; choose Create Virtual Machine when you're ready.", tone: verified ? .success : .info)
             } else {
-                Announcer.shared.announce("\(iso.lastPathComponent) is ready. \(verdict) Choose Use This Installer.", tone: verified ? .success : .info)
+                Announcer.shared.announce("The Windows installer is ready. \(verdict) Choose Use This Installer.", tone: verified ? .success : .info)
             }
         } catch {
             guard !stopped else { return }
-            let message = (error as? AssistantError)?.message ?? "Guest House couldn't read the downloaded file: \(error.localizedDescription)"
+            let message = (error as? AssistantError)?.message ?? "Guest House couldn't read the downloaded file: \(error.localizedDescription) Next: download it again."
             phase = .failed(message)
             AVMLog.write("ISOAssistant: \(message)")
+            AVMLog.write("ISOAssistant: the file was \(iso.lastPathComponent)")
             Announcer.shared.announce(message, tone: .failure)
         }
     }

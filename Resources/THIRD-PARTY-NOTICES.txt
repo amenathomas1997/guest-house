@@ -11,9 +11,12 @@ Resources/Licenses inside the app, one folder per package, and
 INDEX.txt there lists what was collected and from which version. In Guest House,
 Help > Open Source Licenses opens the folder.
 
-Written 2026-10-29 (seventh audit). Tools/build-sysroot.sh collects the
-texts; keep this file in step with it and with Resources/virtio and
-Resources/vdagent.
+Written 2026-10-29 (seventh audit); brought up to date 2026-12-09 (tenth
+audit) with the Windows 3D parts and every patch. Tools/build-sysroot.sh
+collects the texts; keep this file in step with it, with
+Tools/sysroot-patches and with Resources/virtio and Resources/vdagent.
+Tools/build-installer.sh refuses to build a release while a patch, or a
+package whose licence was collected, is not named here.
 
 
 Source code: the offer
@@ -24,8 +27,10 @@ Lesser General Public License, in any version, comes with this offer.
 The complete corresponding source is the pinned source tarball named in
 Tools/build-sysroot.sh (and checked against Tools/sysroot-sources.sha256
 when it is downloaded), or the git commit named there or below, plus
-the patches in Tools/sysroot-patches, which are the only changes Guest House
-makes. For the Windows installers it is the upstream release named
+the patches in Tools/sysroot-patches (and its clones folder), which are
+the only changes Guest House makes; each patch is named below beside what
+it changes, and all of them are in the repository above. For the Windows
+installers and the Windows 3D driver it is the upstream release named
 beside each. The project will provide any of it to anyone who asks at
 the repository above (open an issue, or write to the maintainer named
 in its README), for three years from each Guest House release, for no more
@@ -50,12 +55,28 @@ QEMU 10.0.12-utm (qemu-system-aarch64, qemu-img, libqemu-aarch64-softmmu
   and libqemu-img), UTM's fork of QEMU. GNU General Public License
   version 2; parts under the LGPL version 2.1 and BSD licences, as its
   LICENSE file says. Modified: UTM's patch (qemu/qemu-10.0.12-utm.patch
-  in this folder) and Guest House's five patches in Tools/sysroot-patches
-  (CoreAudio output and the microphone, metal-needs-opengl, usb-camera,
-  usb-hid-bridge, usb-kbd-qnum-keys). Compiled into it: libucontext,
-  UTM's fork at commit 9b1d8f01a6e99166f9808c79966abe10786de8b6 (ISC
-  licence); libfdt from the Device Tree Compiler (BSD 2-clause, or the
-  GPL version 2); and Berkeley SoftFloat 3 (BSD 3-clause). From QEMU's
+  in this folder) and Guest House's twelve patches in
+  Tools/sysroot-patches, each named qemu-10.0.12-utm+ and then:
+    coreaudio-output-unit-and-microphone.patch (sound through the default
+      output unit, and the microphone);
+    coreaudio-output-unit-device.patch (a machine's sound through a chosen
+      output device);
+    hda-per-ear-levels.patch (each ear's level, set while it runs);
+    hvf-dirty-tracking-keeps-rom-read-only.patch (the UEFI variable flash
+      stays read-only after a save);
+    hvf-no-isv-log.patch (says what a data abort was before stopping);
+    metal-needs-opengl.patch (a build file only);
+    no-host-loopback.patch (guests don't reach the Mac's own loopback);
+    open-file-limit.patch (as many open files as the Mac allows);
+    tpm-tis-sysbus-ppi.patch (the TPM's physical presence interface);
+    usb-camera.patch (a USB webcam fed by the Mac's camera);
+    usb-hid-bridge.patch (a USB HID device fed over a socket, for
+      Bluetooth braille displays);
+    usb-kbd-qnum-keys.patch (the USB keyboard's key table).
+  Compiled into it: libucontext, UTM's fork at commit
+  9b1d8f01a6e99166f9808c79966abe10786de8b6 (ISC licence); libfdt from the Device Tree Compiler (BSD 2-clause, or the
+  GPL version 2; the folder dtc); and Berkeley SoftFloat 3 (BSD 3-clause;
+  the folder berkeley-softfloat-3). From QEMU's
   firmware set, staged beside it: efi-virtio.rom, built from iPXE (GPL
   version 2, with its UBDL exception), and vgabios-ramfb.bin, built from
   SeaBIOS (LGPL version 3).
@@ -70,15 +91,23 @@ spice-protocol 0.14.4 (headers compiled into both). BSD 3-clause.
 GStreamer 1.19.1, gst-plugins-base 1.19.1 and gst-plugins-good 1.19.1
   (libgstreamer, libgstapp, libgstaudio and the other gst libraries, with
   the plugins built into them). LGPL version 2 or later (gst-plugins-good:
-  2.1 or later). Modified: Guest House's osxaudio patch in Tools/sysroot-patches.
+  2.1 or later). Modified: Guest House's patch to the osxaudio plugin,
+  Tools/sysroot-patches/gst-plugins-good-1.19.1+osxaudio-drop-on-pause.patch.
 GLib 2.83.0 (libglib, libgio, libgobject, libgmodule, libgthread,
-  libgirepository). LGPL version 2.1 or later. Compiled into libglib:
-  PCRE2 10.44 (BSD 3-clause), from GLib's own subproject.
+  libgirepository). LGPL version 2.1 or later. Modified since Guest House
+  0.4.25: Guest House's patch to libglib,
+  Tools/sysroot-patches/glib-2.83.0+poll-not-select.patch (g_poll has no
+  limit on files on macOS). Compiled into libglib: PCRE2 10.44 (BSD
+  3-clause), from GLib's own subproject.
 usbredir 0.14.0 (libusbredirhost, libusbredirparser). LGPL version 2.1
-  or later. Modified since Guest House 0.4.6: Guest House's interrupt OUT patch to
-  libusbredirhost in Tools/sysroot-patches.
+  or later. Modified since Guest House 0.4.6: Guest House's patch to
+  libusbredirhost,
+  Tools/sysroot-patches/usbredir-0.14.0+interrupt-out-transfers.patch.
 libusb 1.0.25. LGPL version 2.1 or later.
-libslirp 4.9.1, UTM's mirror. BSD 3-clause.
+libslirp 4.9.1, UTM's mirror. BSD 3-clause. Modified since Guest House
+  0.4.45: Guest House's patch,
+  Tools/sysroot-patches/libslirp-v4.9.1+no-host-loopback-addresses.patch
+  (a guest can't name the Mac's loopback addresses).
 gettext 0.22.5. libintl and libasprintf: LGPL version 2.1 or later.
   libgettextlib, libgettextsrc, libgettextpo and libtextstyle: GPL
   version 3 or later; they are in the app because the whole lib folder is
@@ -111,11 +140,30 @@ libtasn1 4.20.0. LGPL version 2.1 or later. Built only because swtpm's
   configure insists on it; nothing from it is in the app.
 ANGLE (libEGL, libGLESv2), from UTM's WebKit fork at commit
   ed78ab6e1a37f4f11583a0bd038f22ec91f3ff10. BSD 3-clause, Google.
-  Modified: Guest House's patch in Tools/sysroot-patches/clones.
+  Modified: Guest House's patch,
+  Tools/sysroot-patches/clones/WebKit+angle-dylibs.patch.
 libepoxy, UTM's fork at commit bf98587477fe68d07b93319ece7b40a7d0e2eabe.
-  MIT licence. Modified: Guest House's patch in Tools/sysroot-patches/clones.
-virglrenderer, UTM's fork at commit
-  451505ad0aa449290f2c0672da6877d57ee770e5. MIT licence.
+  MIT licence. Modified: Guest House's patch,
+  Tools/sysroot-patches/clones/libepoxy+angle-dylibs.patch.
+virglrenderer (libvirglrenderer, and the program virgl_render_server),
+  UTM's fork, https://github.com/utmapp/virglrenderer, at commit
+  b6c4d36e12409fa92eeef4d40322c75292f10bb9. MIT licence. Built with
+  Neptune, UTM's Direct3D 11 and 12 virtualization (Turing Software, MIT
+  licence, part of the same source), and with the render server as its
+  own program: with a Windows machine's 3D setting on, Guest House runs
+  virgl_render_server beside QEMU.
+DXMT (libdxmt-native), Direct3D on Metal, UTM's fork,
+  https://github.com/utmapp/dxmt, at commit
+  8b9d33470d6417734bf156d87d265ca2ede0aaa8. Copyright (c) 2023-2026
+  Feifan He for CodeWeavers. LGPL version 2.1 or later. Its notice is
+  DXMT/LICENSE, and the licence it names, the LGPL version 2.1, is
+  DXMT/COPYING.LIB. The render server uses it for Windows 3D.
+LLVM 15.0.7 (libLTO, libRemarks; the folder llvm-project), built because
+  DXMT's shader compiler needs it. Apache License 2.0 with LLVM
+  exceptions, in llvm-project/llvm/LICENSE.TXT.
+libd3dmetal-native is an empty library UTM's build makes so that the
+  others link. It holds no code, and nothing of Apple's D3DMetal is in
+  Guest House.
 xorriso 1.5.8.pl02 (GNU xorriso). GPL version 3 or later.
 mtools 4.0.49 (mtools, with mformat, mcopy and mdir as links to it).
   GPL version 3 or later.
@@ -128,7 +176,8 @@ Copied into Windows during its setup
 
 These are in the repository, in Resources/virtio and Resources/vdagent,
 and Guest House puts them on the install media it builds. They are copied
-unchanged and never signed again.
+unchanged and never signed again. The Windows 3D driver, listed after
+the virtio drivers, comes with the sysroot instead.
 
 Windows virtio drivers 0.1.285 for ARM64 (NetKVM, Balloon, vioserial,
   viostor), from the Fedora virtio-win project,
@@ -160,6 +209,76 @@ Windows virtio drivers 0.1.285 for ARM64 (NetKVM, Balloon, vioserial,
     LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN
     ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
     POSSIBILITY OF SUCH DAMAGE.
+
+Windows 3D driver, viogpu3d v0.5 for ARM64. It is not in the repository:
+  Tools/build-sysroot.sh downloads viogpu3d-arm64x-signed.zip from the
+  v0.5 release of UTM's fork of the virtio-win drivers,
+  https://github.com/osy/kvm-guest-drivers-windows (which now leads to
+  https://github.com/utmapp/viogpu-wddm), checks it against a pinned
+  checksum, and the app carries it in Resources/viogpu3d, unchanged, as
+  Turing Software signed it. Guest House installs it in a Windows
+  machine only when that machine's 3D setting is turned on. The source
+  is that fork at its tag v0.5, and for Mesa and Neptune the fork named
+  below. Its parts, with the licences their own source states (read
+  2026-12-09):
+    viogpu3d.sys, viogpu3d.inf and viogpu3d.cat, the display driver.
+      Copyright 2019-2025 Red Hat, Inc. and/or its affiliates; one of
+      its files is Copyright (C) 2026 Turing Software, LLC. The fork's
+      LICENSE for the whole project is the virtio-win project's
+      3-clause BSD licence, printed above, with these lines:
+        Copyright 2009-2025 Red Hat, Inc. and/or its affiliates.
+        Copyright 2016 Google, Inc.
+        Copyright 2016 Virtuozzo, Inc.
+        Copyright 2007 IBM Corporation
+      The LICENSE in the driver's own folder (viogpu) is the same text
+      without its third condition.
+    vgpusrv.exe and viogpuap.exe, the driver's programs. Copyright
+      2021-2025 Red Hat, Inc. and/or its affiliates. The 3-clause BSD
+      licence, printed above.
+    vulkan_virtio.dll, with virtio_icd.json which names it to Windows:
+      Mesa's Vulkan driver for virtio-gpu, Mesa 26.1.0-devel
+      (https://www.mesa3d.org), built from UTM's fork,
+      https://github.com/utmapp/mesa, branch neptune. Its source files
+      (src/virtio/vulkan) say Copyright 2019-2026 Google LLC, "based in
+      part on anv and radv which are" Copyright (c) 2015 Intel
+      Corporation, Copyright (c) 2016 Red Hat, and Copyright (c) 2016
+      Bas Nieuwenhuizen; one says Copyright 2014, 2015 Red Hat. All are
+      under the MIT licence, printed below. The library also holds
+      other parts of Mesa, most of it under the same licence; Mesa's
+      licenses folder has the text of each licence it uses.
+    neptune_umd.dll, neptune_umd_arm64.dll, neptune_umd_ec.dll and
+      neptune_umd_x86.dll: Neptune, Turing Software's Direct3D drivers
+      for Windows, the guest's side of Neptune (see virglrenderer
+      above). Their source is in the same Mesa fork, in
+      src/virtio/neptune. Copyright 2026 Turing Software LLC. The
+      driver's own code is under the MIT licence, printed below. The
+      code generated for its protocol (the folder neptune-protocol) is
+      under the Apache License 2.0, whose text is the first part of
+      llvm-project/llvm/LICENSE.TXT in this folder, and at
+      http://www.apache.org/licenses/LICENSE-2.0.
+
+  The MIT licence, as Mesa gives it (its licenses/MIT), for Mesa's
+  Vulkan driver and for Neptune:
+
+    Permission is hereby granted, free of charge, to any person
+    obtaining a copy of this software and associated documentation
+    files (the "Software"), to deal in the Software without
+    restriction, including without limitation the rights to use, copy,
+    modify, merge, publish, distribute, sublicense, and/or sell copies
+    of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
+    BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
+    ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+    CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
 
 spice-vdagent for Windows 0.10.0 (spice-vdagent-x64-0.10.0.msi), the
   SPICE project's guest agent, https://gitlab.freedesktop.org/spice/

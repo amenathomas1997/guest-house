@@ -57,6 +57,9 @@ let package = Package(
                 "AVM/RemoteDesktopAddress.swift",
                 // For its file and checksum patterns (2026-10-30).
                 "views/LinuxISODownload.swift",
+                // Guest House's own text size (2026-12-09): the download
+                // sheet's fonts go through it.
+                "AVM/TextSize.swift",
             ],
             swiftSettings: appSettings
         ),

@@ -2,6 +2,12 @@
 # sync-allison-branch.sh
 # AVM — Accessible Virtual Machine
 #
+# RETIRED (noted 2026-12-09, tenth audit): the original project closed
+# every pull request from this fork on 2026-11-13, and nothing more is
+# offered to it. Kept for the record of how the branches were made. Don't
+# open pull requests or post anything to that repository from it. --push
+# pushes only to this fork's own origin, and updates no pull request now.
+#
 # Rebuilds a branch offered to the original project (2026-10-26):
 # Allison Meloy's allisonfm85/accessible-virtual-machine plus a tree of
 # this fork's, with her app's identity in place of this fork's. Every fix
@@ -35,7 +41,9 @@
 # goes through the same checks.
 #
 #   Tools/sync-allison-branch.sh           main onto for-allison, don't push
-#   Tools/sync-allison-branch.sh --push    and push it (updates her PR)
+#   Tools/sync-allison-branch.sh --push    and push it to this fork's origin
+#                                          (it updated her pull request
+#                                          while one was open; none is now)
 #
 # Any tree onto any base (2026-10-27, one pull request per feature):
 #   --tree REV        the tree to take (default origin/main)

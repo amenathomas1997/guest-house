@@ -30,6 +30,10 @@ enum UsageCountsSender {
     }
 
     static func set(_ share: Bool) {
+        // 2026-12-09, tenth audit #5.10: counting starts at the yes. What
+        // was noted while sharing was off, or before the question was
+        // answered, went out with the first fuller message afterwards.
+        if share, choice != true, detail == true { UsageCounts.forgetAll() }
         UserDefaults.standard.set(share ? "yes" : "no", forKey: UsageCounts.choiceKey)
         AVMLog.write("Guest House: usage counts — sharing turned \(share ? "on" : "off")")
         if share { sendIfDue() }
@@ -45,6 +49,8 @@ enum UsageCountsSender {
     }
 
     static func setDetail(_ share: Bool) {
+        // 2026-12-09, tenth audit #5.10: as in set, above.
+        if share, detail != true { UsageCounts.forgetAll() }
         UserDefaults.standard.set(share ? "yes" : "no", forKey: UsageCounts.detailKey)
         AVMLog.write("Guest House: usage counts — features and install results turned \(share ? "on" : "off")")
     }
@@ -220,7 +226,7 @@ enum UsageCountsSender {
             alert.informativeText = "This helps me know how many people use Guest House, what they use it for and where installs go wrong, so I know what to work on. Once a day, Guest House would send only this: its version, your macOS version, your language, how many Windows, Linux and macOS machines you have, whether it is the first message this week and this month, \(fuller). \(never)"
             alert.addButton(withTitle: "Share Anonymous Counts")
             alert.addButton(withTitle: "Don't Share")
-            let yes = alert.runModal() == .alertFirstButtonReturn
+            let yes = saidYes(alert)
             setDetail(yes)
             set(yes)
             Announcer.shared.announce(yes ? "Thank you. Anonymous counts are shared. You can change this in Settings, under General."
@@ -231,10 +237,30 @@ enum UsageCountsSender {
             alert.informativeText = "You agreed to share anonymous usage counts. Guest House can now add a little more to that daily message, to show me what people use and where installs go wrong: \(fuller). \(never) If you choose Keep It As It Is, Guest House goes on sending only what you agreed to before."
             alert.addButton(withTitle: "Share These Too")
             alert.addButton(withTitle: "Keep It As It Is")
-            let yes = alert.runModal() == .alertFirstButtonReturn
+            let yes = saidYes(alert)
             setDetail(yes)
             Announcer.shared.announce(yes ? "Thank you. Features and install results are shared too. You can change this in Settings, under General."
                                           : "Nothing more is shared. You can change this in Settings, under General.", tone: .info)
         }
+    }
+
+    /// Runs a question whose first button is the yes. 2026-12-09, tenth
+    /// audit #2.6: this question opens by itself, from a timer, so a key
+    /// meant for the window the person was in can land on it. Return chose
+    /// the first button, the yes, and that was stored as consent and never
+    /// asked again. Now no button answers to Return, and the keyboard
+    /// starts on the no, so sharing always takes a deliberate move to its
+    /// button.
+    private static func saidYes(_ alert: NSAlert) -> Bool {
+        alert.buttons[0].keyEquivalent = ""
+        // As USBPlugPrompt does for its own question: once the alert is up,
+        // from inside runModal.
+        alert.layout()
+        let no = alert.buttons[1]
+        alert.window.initialFirstResponder = no
+        RunLoop.main.perform(inModes: [.modalPanel]) {
+            MainActor.assumeIsolated { _ = alert.window.makeFirstResponder(no) }
+        }
+        return alert.runModal() == .alertFirstButtonReturn
     }
 }

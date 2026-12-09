@@ -169,7 +169,7 @@ extension VMManager {
     /// new one gets this one); true: it's set, as after the user typed one.
     func setUpRemoteDesktop(configuration: VMConfiguration, user: String, password: String, setPassword: Bool = true) async -> RemoteDesktopSetup {
         guard case .running = state, let agent = guestAgentSocketPath, FileManager.default.fileExists(atPath: agent) else {
-            return .failed("\(configuration.name) isn't running with its agent yet. Start it, wait a minute, then try again.")
+            return .failed("\(configuration.name) isn't running with Guest House's agent in it yet. Next: start it, wait a minute, then try again.")
         }
         AVMLog.write("remoteDesktop: setting up the Remote Desktop account in \(configuration.name) (password \(setPassword ? "set" : "kept"))")
         do {
@@ -181,9 +181,11 @@ extension VMManager {
         } catch {
             // Only the first line, and never spoken (2026-10-28, second
             // review): a script's error can quote the line that failed.
-            let first = error.localizedDescription.split(whereSeparator: \.isNewline).first.map(String.init) ?? "no detail"
+            // The machine's own words, as before (2026-12-09, WCAG audit W4):
+            // the error's description is now a plain sentence without them.
+            let first = AVMError.rawWords(of: error).split(whereSeparator: \.isNewline).first.map(String.init) ?? "no detail"
             AVMLog.write("remoteDesktop: setup failed: \(first.prefix(160))")
-            return .failed("Remote Desktop couldn't be set up in \(configuration.name). The reason is in Guest House's diagnostic log.")
+            return .failed("Remote Desktop couldn't be set up in \(configuration.name). Details are in the diagnostic log. To send it, choose Help, then Report a Problem.")
         }
     }
 
@@ -218,10 +220,10 @@ extension VMManager {
         // Markers nothing else prints (2026-10-28, fifth audit): an account
         // named HOMEOFFICE in an error line read as the Home edition.
         if out.contains("AVM-RD-HOME") {
-            return .unsupported("This Windows is the Home edition, which has no Remote Desktop host built in. Remote Desktop needs Windows 11 Pro.")
+            return .unsupported("This Windows is the Home edition, which has no Remote Desktop host built in. Remote Desktop needs Windows 11 Pro. Next: turn Remote Desktop off in this machine's Settings, or use a machine with Windows 11 Pro.")
         }
         guard out.contains("AVM-RD-READY") else {
-            throw AVMError.qmpCommandFailed(out.trimmingCharacters(in: .whitespacesAndNewlines).description)
+            throw AVMError.qmpCommandFailed(out.trimmingCharacters(in: .whitespacesAndNewlines).description, fromMachine: true)
         }
         return .ready("Remote Desktop is on in \(configuration.name), with the account \(user).")
     }
@@ -277,14 +279,14 @@ extension VMManager {
         """
         let out = try await agentRun("/bin/sh", ["-c", host], limit: .seconds(600))
         if out.contains("NOPKG") {
-            return .unsupported("Guest House doesn't know how to install xrdp on this Linux. Install xrdp yourself, then connect with the account \(user).")
+            return .unsupported("Guest House doesn't know how to install xrdp, the Remote Desktop service, on this Linux. Next: install xrdp yourself in it, then connect with the account \(user).")
         }
         guard out.contains("AVM-RD-READY") else {
-            throw AVMError.qmpCommandFailed(out.trimmingCharacters(in: .whitespacesAndNewlines).description)
+            throw AVMError.qmpCommandFailed(out.trimmingCharacters(in: .whitespacesAndNewlines).description, fromMachine: true)
         }
         let sound = out.contains("SOUND")
         return .ready("Remote Desktop is on in \(configuration.name), with the account \(user)."
-                      + (sound ? "" : " This Linux has no xrdp sound module, so the remote session has no sound."))
+                      + (sound ? "" : " This Linux has no sound add-on for xrdp, its Remote Desktop service, so the remote session has no sound."))
     }
 
     /// GNOME's own RDP server, for AlmaLinux and Rocky (2026-10-31), which
@@ -318,7 +320,7 @@ extension VMManager {
         // The password by standard input, as for the account.
         let out = try await agentRun("/bin/sh", ["-c", host, "sh", user], limit: .seconds(300), input: "\(password)\n")
         guard out.contains("AVM-RD-READY") else {
-            throw AVMError.qmpCommandFailed(out.trimmingCharacters(in: .whitespacesAndNewlines).description)
+            throw AVMError.qmpCommandFailed(out.trimmingCharacters(in: .whitespacesAndNewlines).description, fromMachine: true)
         }
         return .ready("Remote Desktop is on in \(configuration.name), with GNOME's own Remote Desktop and the account \(user).")
     }

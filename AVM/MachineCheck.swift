@@ -55,7 +55,11 @@ extension VMManager {
         AVMLog.write("Guest House: Check This Machine — \(machine): \(result.problems.count) problem(s), \(result.fine.count) fine")
         // Said beside the result, not as a problem with the machine: someone
         // may want the shortcuts for Spaces.
-        let mac = Self.macTakesControlArrows ? " " + MacSpacesShortcuts.words(machine: machine) : ""
+        // 2026-12-09, tenth audit #5.6: not when Guest House turns the Mac's
+        // shortcuts off itself while the keyboard is in a machine
+        // (MacShortcutsInMachine, 0.4.52): the keys do reach the machine
+        // then, and this went on saying they wouldn't.
+        let mac = Self.macTakesControlArrows && !MacShortcutsInMachine.allowed ? " " + MacSpacesShortcuts.words(machine: machine) : ""
         let reading = healthReading(since: startedAt ?? Date())
         let health = MachineHealth(reading)
         AVMLog.write("Guest House: Check This Machine — QEMU has \(reading.openFiles) of \(reading.fileLimit) files open, \(reading.memoryBytes >> 20) MB, \(reading.faults) fault(s)")
@@ -107,7 +111,8 @@ extension VMManager {
         // Nothing to say when Guest House turns them off itself.
         guard configuration.guestOS == .windows, !Self.warnedAboutMacSpacesShortcuts, !MacShortcutsInMachine.allowed else { return }
         // Every Control key the Mac holds, not only the arrows for Spaces
-        // (2026-11-16): Control-F4 and its neighbours, Control-Up and Down.
+        // (2026-11-16): Control-Up and Down, and Control-Space. Not the
+        // function keys, which Guest House can claim (MacKeptKeys.all).
         let domain = "com.apple.symbolichotkeys" as CFString
         CFPreferencesAppSynchronize(domain)
         let kept = MacKeptKeys.kept(CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, domain) as? [String: Any])

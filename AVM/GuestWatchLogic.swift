@@ -94,7 +94,9 @@ nonisolated struct GuestProcesses: Equatable {
 /// is still the machine's Windows key.
 nonisolated enum AVMKeysInMachine {
     private static let plain: Set<UInt16> = [31, 34, 9, 2]      // O, I, V, D
-    private static let withOption: Set<UInt16> = [31, 34, 8]    // O, I, C
+    // A, N and X (2026-12-09, WCAG audit W2, F3, F9): Say Last Message
+    // Again, Say Held Messages and Stop Speaking, from inside a machine too.
+    private static let withOption: Set<UInt16> = [31, 34, 8, 0, 45, 7]    // O, I, C, A, N, X
 
     /// Control with an arrow, Home, End, Page Up or Page Down, and no Command:
     /// the machine's, not the Mac's Window menu.
@@ -260,7 +262,7 @@ nonisolated struct MachineCheckResult: Sendable {
             if values["sound"] == "1" && values["sounddevice"] == "1" {
                 fine.append("sound is working")
             } else {
-                problems.append(Problem(what: "its sound isn't working", next: "restart it. If that doesn't help, choose Report a Problem in the Help menu"))
+                problems.append(Problem(what: "its sound isn't working", next: "restart it. If that doesn't help, choose Help, then Report a Problem"))
             }
         }
         if let soundLevels {
@@ -276,13 +278,13 @@ nonisolated struct MachineCheckResult: Sendable {
             if values["clipboard"] == "1" {
                 fine.append("the clipboard agent is running")
             } else {
-                problems.append(Problem(what: "the clipboard agent isn't running", next: windows ? "install spice-vdagent from spice-space.org in it" : "sign out of it and back in"))
+                problems.append(Problem(what: "the clipboard agent isn't running", next: windows ? "install the clipboard agent, named spice-vdagent, from spice-space.org in it" : "sign out of it and back in"))
             }
         }
         if values["sharedfolder"] == "1" {
             fine.append("the shared folder service is running")
         } else {
-            problems.append(Problem(what: "the shared folder service isn't running", next: windows ? "install spice-webdavd from spice-space.org in it" : "choose Virtual Machine, Repair for Guest House, if it's offered, or restart it"))
+            problems.append(Problem(what: "the shared folder service isn't running", next: windows ? "install the shared folder service, named spice-webdavd, from spice-space.org in it" : "choose Virtual Machine, Repair for Guest House, if it's offered, or restart it"))
         }
     }
 
@@ -338,8 +340,18 @@ nonisolated enum ControlAltStandIn {
     /// doesn't take it for Alt alone either. `windowsKeyDown` is the
     /// Windows key's code while the machine still has it down.
     static func steps(key: Int32, windowsKeyDown: Int32?) -> [Step] {
+        steps(key: key, windowsKeysDown: windowsKeyDown.map { [$0] } ?? [])
+    }
+
+    /// 2026-12-09, tenth audit #5.8: every Windows key the machine has
+    /// down, not only the one pressed last. With both Command keys held,
+    /// only the second was let go here, the first's own release was then
+    /// taken for the one already sent, and the left Windows key stayed
+    /// down in the machine, turning every key typed into a Windows-key
+    /// shortcut.
+    static func steps(key: Int32, windowsKeysDown: [Int32]) -> [Step] {
         var steps = [Step(press: true, code: control)]
-        if let windowsKey = windowsKeyDown { steps.append(Step(press: false, code: windowsKey)) }
+        steps += windowsKeysDown.map { Step(press: false, code: $0) }
         steps += [Step(press: true, code: key), Step(press: false, code: key), Step(press: false, code: control)]
         return steps
     }
@@ -400,15 +412,11 @@ nonisolated enum MacKeptKeys {
         }
     }
 
-    /// "Control-F1 to Control-F8" for a run of function keys; the rest by name.
+    /// The keys by name: "A", "A and B", "A, B and C". (2026-12-09, tenth
+    /// audit: the part that joined a run of function keys is gone; the list
+    /// above has had no function key since they were found claimable.)
     static func names(_ kept: [Shortcut]) -> String {
-        let functionKeys = kept.filter { $0.name.hasPrefix("Control-F") }
-        var names = kept.filter { !$0.name.hasPrefix("Control-F") }.map(\.name)
-        if functionKeys.count >= 3, let first = functionKeys.first, let last = functionKeys.last {
-            names.append("\(first.name) to \(last.name)")
-        } else {
-            names += functionKeys.map(\.name)
-        }
+        let names = kept.map(\.name)
         return names.count <= 1 ? names.joined() : names.dropLast().joined(separator: ", ") + " and " + (names.last ?? "")
     }
 
@@ -479,7 +487,7 @@ nonisolated struct MachineHealth: Sendable {
             found.append(Warning(kind: "memory", words: "it's using nearly all your Mac's memory. Next: shut it down and give it less, in its Settings."))
         }
         if reading.faults > 0 {
-            found.append(Warning(kind: "faults", words: "the program that runs it, QEMU, has reported a fault since it started. It may stop working. Next: save your work, and choose Report a Problem in the Help menu."))
+            found.append(Warning(kind: "faults", words: "the program that runs it, QEMU, has reported a fault since it started. It may stop working. Next: save your work, and choose Help, then Report a Problem."))
         }
         warnings = found
     }
@@ -595,6 +603,24 @@ nonisolated enum BackupSchedule {
         }.sorted()
         return Array(mine.dropLast(keep))
     }
+
+    /// 2026-12-09, tenth audit #1.4: of a folder's names, the hidden working
+    /// folders this machine's backups left when they were cut short. Exactly
+    /// ".<base> backup yyyy-MM-dd HHmm.<ext>-partial-<something>" or
+    /// "…-replacing-<something>", the names MachineArchive.writePackage
+    /// makes for a backup, and nothing else: what matches here is removed.
+    static func leftoverPartials(in names: [String], base: String, ext: String) -> [String] {
+        let shape = Array("dddd-dd-dd dddd")
+        let start = ".\(base) backup "
+        return names.filter { name in
+            guard name.hasPrefix(start) else { return false }
+            let rest = Array(name.dropFirst(start.count))
+            guard rest.count > shape.count,
+                  zip(rest, shape).allSatisfy({ c, s in s == "d" ? c.isASCII && c.isNumber : c == s }) else { return false }
+            let tail = String(rest.dropFirst(shape.count))
+            return [".\(ext)-partial-", ".\(ext)-replacing-"].contains { tail.hasPrefix($0) && tail.count > $0.count }
+        }
+    }
 }
 
 // MARK: - Keeping the Mac awake
@@ -675,8 +701,9 @@ nonisolated enum UsageCounts {
     /// already said yes to the short one.
     static let detailKey = "UsageCountsDetail"
     /// What has happened since the last message that arrived: a name and
-    /// how many times. Kept on this Mac whatever the answers are, and only
-    /// ever sent with a yes to the fuller message.
+    /// how many times. Kept on this Mac whatever the answers are, only
+    /// ever sent with a yes to the fuller message, and emptied at that yes
+    /// (forgetAll), so nothing from before it is sent.
     static let notesKey = "UsageCountsNotes"
     /// The day this copy first ran with usage counts in it.
     static let firstDayKey = "UsageCountsFirstDay"
@@ -703,6 +730,11 @@ nonisolated enum UsageCounts {
 
     /// From any thread. One more of this, since the last message.
     static func note(_ note: Note, in defaults: UserDefaults = .standard) {
+        // 2026-12-09, tenth audit #5.10: not from a test run, which works in
+        // a support folder of its own. Run from a copy with Guest House's
+        // real identifier, its starts and saves were added to the user's
+        // own notes.
+        if defaults === UserDefaults.standard, AVMPaths.supportDirectoryOverride != nil { return }
         notesLock.lock(); defer { notesLock.unlock() }
         var notes = defaults.dictionary(forKey: notesKey) as? [String: Int] ?? [:]
         notes[note.rawValue] = min(999, (notes[note.rawValue] ?? 0) + 1)
@@ -724,6 +756,14 @@ nonisolated enum UsageCounts {
             notes[name] = left > 0 ? left : nil
         }
         defaults.set(notes, forKey: notesKey)
+    }
+
+    /// 2026-12-09, tenth audit #5.10: everything noted so far is dropped, as
+    /// the person says yes to the fuller message, so that message only ever
+    /// holds what was done after the yes.
+    static func forgetAll(in defaults: UserDefaults = .standard) {
+        notesLock.lock(); defer { notesLock.unlock() }
+        defaults.removeObject(forKey: notesKey)
     }
 
     /// How long this copy has been in use, in four rough bands.

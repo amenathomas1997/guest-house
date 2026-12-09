@@ -14,6 +14,8 @@
 #   Tools/publish-release.sh --early    a prerelease, offered only to copies with
 #                                       "Get new versions early" on, until
 #                                       Tools/promote-release.sh <version>
+#   Tools/publish-release.sh --early --draft
+#                                       a draft of an early release
 #
 # Needs the GitHub CLI (gh), signed in with access to this repository.
 
@@ -29,13 +31,28 @@ FEED_BRANCH="${AVM_FEED_BRANCH:-main}"
 OUT_DIR="$REPO_ROOT/build/installer"
 DRAFT=0
 EARLY=0
-[ "${1:-}" = "--draft" ] && DRAFT=1
-[ "${1:-}" = "--early" ] && EARLY=1
+# 2026-12-09, tenth audit #6.1: every option is read, and one this script
+# doesn't know stops it. Only the first was looked at, and only for the
+# exact words, so a typo (--erly) published to everyone, --early --draft
+# was published and not a draft, and --draft --early dropped --early.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --draft) DRAFT=1; shift ;;
+        --early) EARLY=1; shift ;;
+        -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *)
+            echo "Unknown option: $1. Nothing was published."
+            echo "Next: run Tools/publish-release.sh with no option (for everyone), with --early, with --draft, or with both."
+            exit 64
+            ;;
+    esac
+done
 
 fail() {
     echo "FAILED: $1"
     if [ $# -ge 2 ]; then echo "Next: $2"; fi
-    command -v say >/dev/null && say "Publishing failed." || true
+    # A minute at most (2026-12-09): with the Mac's sound output not answering, say waited without end and the script with it.
+    command -v say >/dev/null && perl -e 'alarm shift; exec @ARGV' 60 say "Publishing failed." || true
     exit 1
 }
 
@@ -59,6 +76,8 @@ grep -q "edSignature" "$ITEM" || fail "The update feed entry has no signature." 
 # blocked it for every new user; and a build made on another branch was
 # tagged at main's tip.
 xcrun stapler validate "$DMG" >/dev/null 2>&1 || fail "GuestHouse-$VERSION.dmg isn't notarized." "Run Tools/build-installer.sh without --skip-notarize."
+# Nor a build whose unit tests were skipped (2026-12-09, tenth audit #6.3).
+[ ! -e "$OUT_DIR/tests-skipped.txt" ] || fail "This build's unit tests were skipped (--skip-tests), so it isn't tested." "Run Tools/build-installer.sh again without --skip-tests."
 BUILT="$(cat "$OUT_DIR/built-commit.txt" 2>/dev/null || true)"
 [ -n "$BUILT" ] && [ "$BUILT" = "$(git -C "$REPO_ROOT" rev-parse HEAD)" ] || fail "The build in $OUT_DIR wasn't made from this commit of $FEED_BRANCH." "Run Tools/build-installer.sh again here, on $FEED_BRANCH."
 if grep -q "<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>" "$REPO_ROOT/appcast.xml"; then
@@ -106,17 +125,58 @@ if ! "$(dirname "$0")/test-release.sh" --dmg "$DMG"; then
     fail "The release test failed." "Read the NO lines above, rebuild with Tools/build-installer.sh, and publish again."
 fi
 echo
+# 2026-12-09, tenth audit #6.12: the feed with this release's entry is made
+# and checked now, in a copy, before anything is public. It was first tried
+# after the release was on GitHub: a failure there ended the script with
+# Python's own words, and a feed without its <language> line got the entry
+# written into its first line.
+NEW_FEED=""
+if [ "$DRAFT" = "0" ]; then
+    NEW_FEED="$(mktemp "${TMPDIR:-/tmp}/avm-appcast.XXXXXX")"
+    trap 'rm -f "$NEW_FEED"' EXIT
+    # Newest first: the entry goes right after the feed's comment block.
+    python3 - "$REPO_ROOT/appcast.xml" "$ITEM" "$EARLY" "$NEW_FEED" <<'PY' || fail "The feed entry couldn't be put into a copy of appcast.xml. Nothing was published." "Read the line above, check appcast.xml and build/installer/appcast-item.xml, then run this again."
+import sys
+feed, item, out = sys.argv[1], open(sys.argv[2]).read(), sys.argv[4]
+if sys.argv[3] == "1":
+    if "<sparkle:shortVersionString>" not in item:
+        sys.exit("The feed entry has no version line to mark as early.")
+    item = item.replace("<sparkle:shortVersionString>", "<sparkle:channel>early</sparkle:channel>\n            <sparkle:shortVersionString>", 1)
+text = open(feed).read()
+anchor = "<language>en</language>\n"
+start = text.find(anchor)
+if start == -1:
+    sys.exit("appcast.xml has no <language>en</language> line to put the entry after.")
+i = text.find("-->", start)
+at = text.find("\n", i) + 1 if i != -1 else start + len(anchor)
+if at <= start:
+    sys.exit("appcast.xml ends inside its comment block.")
+open(out, "w").write(text[:at] + item + text[at:])
+PY
+    xmllint --noout "$NEW_FEED" || fail "With this release's entry, appcast.xml would no longer be valid XML. Nothing was published." "Check build/installer/appcast-item.xml and appcast.xml, then run this again."
+fi
+
 echo "About to publish Guest House $VERSION to https://github.com/$REPO_SLUG"
 echo "  $(basename "$DMG"), $(du -h "$DMG" | cut -f1)"
 echo "  $(basename "$ZIP"), $(du -h "$ZIP" | cut -f1)"
-[ "$DRAFT" = "1" ] && echo "  as a DRAFT release; appcast.xml is not changed"
+# Who gets it, said every time (2026-12-09, tenth audit #6.1): the question
+# read the same for an early release and a full one.
+if [ "$DRAFT" = "1" ] && [ "$EARLY" = "1" ]; then
+    echo "  as a DRAFT of an EARLY release; appcast.xml is not changed, so no installed copy is offered it yet"
+elif [ "$DRAFT" = "1" ]; then
+    echo "  as a DRAFT release; appcast.xml is not changed, so no installed copy is offered it yet"
+elif [ "$EARLY" = "1" ]; then
+    echo "  as an EARLY release: only copies with \"Get new versions early\" on are offered it"
+else
+    echo "  for EVERYONE: every installed copy of Guest House is offered it"
+fi
 printf "Publish? Type yes to continue: "
 read -r answer
 [ "$answer" = "yes" ] || { echo "Nothing was published."; exit 0; }
 
 DRAFT_FLAG=()
-[ "$DRAFT" = "1" ] && DRAFT_FLAG=(--draft)
-[ "$EARLY" = "1" ] && DRAFT_FLAG=(--prerelease)
+[ "$DRAFT" = "1" ] && DRAFT_FLAG+=(--draft)
+[ "$EARLY" = "1" ] && DRAFT_FLAG+=(--prerelease)
 if [ "$EXISTING" = "1" ]; then
     gh release upload "v$VERSION" "$DMG" "$ZIP" --repo "$REPO_SLUG" --clobber || fail "gh could not replace the release's files."
     # A draft's commit is this build's (2026-11-05 audit): a draft has no tag
@@ -148,24 +208,21 @@ else
 fi
 
 if [ "$DRAFT" = "1" ]; then
-    echo "Draft release made. Publish it on GitHub, then run this script again without --draft to update the feed."
+    if [ "$EARLY" = "1" ]; then
+        echo "Draft of an early release made. Publish it on GitHub, then run this script again with --early and without --draft to update the feed."
+    else
+        echo "Draft release made. Publish it on GitHub, then run this script again without --draft to update the feed."
+    fi
     exit 0
 fi
 
-# Newest first: the entry goes right after the feed's comment block.
-python3 - "$REPO_ROOT/appcast.xml" "$ITEM" "$EARLY" <<'PY'
-import sys
-feed, item = sys.argv[1], open(sys.argv[2]).read()
-if sys.argv[3] == "1":
-    assert "<sparkle:shortVersionString>" in item
-    item = item.replace("<sparkle:shortVersionString>", "<sparkle:channel>early</sparkle:channel>\n            <sparkle:shortVersionString>", 1)
-text = open(feed).read()
-anchor = "<language>en</language>\n"
-i = text.find("-->", text.find(anchor))
-at = text.find("\n", i) + 1 if i != -1 else text.find(anchor) + len(anchor)
-open(feed, "w").write(text[:at] + item + text[at:])
-PY
-xmllint --noout "$REPO_ROOT/appcast.xml" || fail "appcast.xml is no longer valid XML; nothing was pushed." "Check the file, then commit and push it yourself."
+# The feed made and checked before the question (tenth audit #6.12) goes into
+# place now. Not over an edit made while this waited for "yes".
+git -C "$REPO_ROOT" diff --quiet -- appcast.xml \
+    || fail "The release v$VERSION is public, but appcast.xml was changed while this ran, so the feed entry wasn't added." "Undo that change (git checkout -- appcast.xml), then run this script again: it finishes a release that is already on GitHub."
+cp "$NEW_FEED" "$REPO_ROOT/appcast.xml" \
+    || fail "The release v$VERSION is public, but appcast.xml couldn't be written." "Run this script again: it finishes a release that is already on GitHub."
+xmllint --noout "$REPO_ROOT/appcast.xml" || fail "The release v$VERSION is public, but appcast.xml is no longer valid XML; nothing was pushed." "Check the file, then commit and push it yourself."
 # After the release is public, a failure says so (2026-10-28, fourth audit):
 # set -e ended the script with only git's own error.
 git -C "$REPO_ROOT" commit -q -m "Appcast: add v$VERSION entry" -- appcast.xml \
@@ -177,4 +234,4 @@ if [ "$EARLY" = "1" ]; then
 else
     echo "Update feed updated and pushed. Installed copies of Guest House will be offered $VERSION."
 fi
-command -v say >/dev/null && say "Guest House $VERSION is published." || true
+command -v say >/dev/null && perl -e 'alarm shift; exec @ARGV' 60 say "Guest House $VERSION is published." || true

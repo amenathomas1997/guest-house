@@ -241,10 +241,12 @@ final class VMStore: ObservableObject {
         let readable = Self.readableEntries(in: try? Data(contentsOf: copy))
         let count = readable?.machines.count ?? 0
         let alert = NSAlert()
-        alert.messageText = "Restore the machine list from \(newest)?"
+        // 2026-12-09, WCAG audit W9 (3.1.6): the copy's file name, a row of
+        // letters, digits and dashes, comes last and not in the question.
+        alert.messageText = "Restore the machine list from the newest copy Guest House kept?"
         alert.informativeText = count > 0
-            ? "Guest House can read \(count == 1 ? "one machine" : "\(count) machines") in that copy. Your current list, with \(configurations.count == 1 ? "one machine" : "\(configurations.count) machines"), is set aside first. Machines' files aren't touched."
-            : "Guest House can't read any machine in that copy, so restoring it would give an empty list. The copy is kept for a report."
+            ? "Guest House can read \(count == 1 ? "one machine" : "\(count) machines") in that copy. Your current list, with \(configurations.count == 1 ? "one machine" : "\(configurations.count) machines"), is set aside first. Machines' files aren't touched. The copy's file name is \(newest)."
+            : "Guest House can't read any machine in that copy, so restoring it would give an empty list. The copy is kept for a report. Its file name is \(newest)."
         alert.alertStyle = .warning
         alert.addButton(withTitle: "Cancel")
         if count > 0 { alert.addButton(withTitle: "Restore the List") }
@@ -254,14 +256,14 @@ final class VMStore: ObservableObject {
         do {
             _ = try FileManager.default.replaceItemAt(url, withItemAt: copy, backupItemName: nil, options: [.usingNewMetadataOnly])
         } catch {
-            Announcer.shared.announce("The list wasn't restored. Reason: \(error.localizedDescription)", tone: .failure)
+            Announcer.shared.announce("The list wasn't restored. Reason: \(error.localizedDescription) Next: choose Help, then Report a Problem.", tone: .failure)
             return
         }
         loadFailed = false
         unreadableEntries = readable?.kept ?? []
         configurations = loadAll()
         AVMLog.write("Guest House: VMStore — the machine list was restored from \(newest); \(configurations.count) machine(s).")
-        Announcer.shared.announce("The machine list is restored: \(configurations.count == 1 ? "one machine" : "\(configurations.count) machines"). The list you had is kept as configurations-before-restore-\(stamp).json.", tone: .success)
+        Announcer.shared.announce("The machine list is restored: \(configurations.count == 1 ? "one machine" : "\(configurations.count) machines"). The list you had is kept in Guest House's folder in Application Support, in a file whose name starts with the words configurations before restore.", tone: .success)
     }
 
     // MARK: - Init
@@ -313,7 +315,7 @@ final class VMStore: ObservableObject {
                 let aside = url.deletingLastPathComponent().appendingPathComponent("configurations-unreadable-\(stamp).json")
                 if (try? fileManager.copyItem(at: url, to: aside)) != nil {
                     asideKept = true
-                    kept = "a copy is kept as \(aside.lastPathComponent), in Guest House's folder in Application Support"
+                    kept = "a copy is kept in Guest House's folder in Application Support, in a file whose name starts with the words configurations unreadable"
                     AVMLog.write("Guest House: VMStore — the unreadable list is kept as \(aside.lastPathComponent).")
                 }
             }
@@ -324,9 +326,9 @@ final class VMStore: ObservableObject {
             unreadableEntries = readable?.kept ?? []
             let message: String
             if let readable, !readable.machines.isEmpty {
-                message = "Guest House couldn't read \(readable.unreadable == 1 ? "one machine" : "\(readable.unreadable) machines") in your list, so \(readable.unreadable == 1 ? "it isn't" : "they aren't") shown; \(kept). Your machines' files are untouched. Next: report the problem from the Help menu."
+                message = "Guest House couldn't read \(readable.unreadable == 1 ? "one machine" : "\(readable.unreadable) machines") in your list, so \(readable.unreadable == 1 ? "it isn't" : "they aren't") shown; \(kept). Your machines' files are untouched. Next: choose Help, then Report a Problem."
             } else {
-                message = "Guest House couldn't read your list of virtual machines, so it shows none; \(kept). Your machines' files are untouched. Next: report the problem from the Help menu, before making new machines."
+                message = "Guest House couldn't read your list of virtual machines, so it shows none; \(kept). Your machines' files are untouched. Next: choose Help, then Report a Problem, before making new machines."
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
                 MainActor.assumeIsolated { Announcer.shared.announce(message, tone: .failure) }
@@ -387,7 +389,7 @@ final class VMStore: ObservableObject {
             if !refusalSaid {
                 refusalSaid = true
                 Task { @MainActor in
-                    Announcer.shared.announce("Guest House won't save changes to your list of virtual machines, because it couldn't read the list or keep a copy of it, and saving would replace it. Next: report the problem from the Help menu.", tone: .failure)
+                    Announcer.shared.announce("Guest House won't save changes to your list of virtual machines, because it couldn't read the list or keep a copy of it, and saving would replace it. Next: choose Help, then Report a Problem.", tone: .failure)
                 }
             }
             return
@@ -547,7 +549,7 @@ final class VMStore: ObservableObject {
         } catch {
             AVMLog.write("Guest House: VMStore — FAILED to \(permanently ? "delete" : "move to Trash") VM directory for '\(configuration.name)': \(error.localizedDescription). Entry kept.")
             if !permanently, fileManager.fileExists(atPath: url.path) {
-                throw NoTrashError(errorDescription: "The drive holding \(configuration.name) has no Trash, so its files can't be set aside. \(error.localizedDescription)")
+                throw NoTrashError(errorDescription: "The drive holding \(configuration.name) has no Trash, so its files can't be set aside.")
             }
             throw error
         }
@@ -607,10 +609,14 @@ nonisolated enum RestorePointError: LocalizedError, Sendable {
     }
 }
 
-/// Restore points for a stopped VM (2026-10-25). Only ever while the VM is
-/// stopped: QEMU holds the disk while it runs, and a snapshot of a running
-/// guest's disk alone would not match its memory. The qemu-img work runs
-/// off the main thread.
+/// Restore points (2026-10-25). The qemu-img work here is for a stopped
+/// machine: QEMU holds the disk while it runs, and a snapshot of a running
+/// guest's disk alone would not match its memory. A running machine's
+/// restore point is taken by QEMU itself, memory and all (2026-10-27,
+/// VMManager.createRunningRestorePoint), and uses this file's folder,
+/// label and list code; the list reads with -U, so it works while QEMU
+/// holds the disk. The qemu-img work runs off the main thread.
+/// (2026-12-09, tenth audit: this said "only ever while the VM is stopped".)
 nonisolated enum RestorePoints {
     static let folderName = "restore-points"
 
@@ -729,8 +735,37 @@ nonisolated enum RestorePoints {
             }
         } catch {
             try? fm.removeItem(at: folder)
-            throw RestorePointError.tool("The restore point could not be saved: \(error.localizedDescription)")
+            // The system's words to the log (2026-12-09, WCAG audit W4).
+            AVMLog.write("Guest House: RestorePoints — the restore point's folder couldn't be written: \(error.localizedDescription)")
+            throw RestorePointError.tool("The restore point could not be saved: its files couldn't be written. \(whyNotWritten(error))")
         }
+    }
+
+    /// Why a file of a restore point couldn't be written, with the one next
+    /// step that fits it.
+    /// 2026-12-09, review of the tenth audit's fixes: every failure here was
+    /// said as "The drive may be full.", so a drive that is read-only, or a
+    /// folder macOS wouldn't let Guest House write to, sent the user to free
+    /// space that was never short. Full is said only when the system says
+    /// full; the system's own words are in the log line beside each throw.
+    static func whyNotWritten(_ error: Error) -> String {
+        var seen: [(domain: String, code: Int)] = []
+        var next: NSError? = error as NSError
+        while let one = next, seen.count < 4 {
+            seen.append((one.domain, one.code))
+            next = one.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        func has(_ domain: String, _ codes: [Int]) -> Bool {
+            seen.contains { $0.domain == domain && codes.contains($0.code) }
+        }
+        if has(NSCocoaErrorDomain, [NSFileWriteOutOfSpaceError]) || has(NSPOSIXErrorDomain, [Int(ENOSPC), Int(EDQUOT)]) {
+            return "The drive is full. Next: free some space on the drive the machine is kept on, then try again."
+        }
+        if has(NSCocoaErrorDomain, [NSFileWriteNoPermissionError, NSFileReadNoPermissionError, NSFileWriteVolumeReadOnlyError])
+            || has(NSPOSIXErrorDomain, [Int(EACCES), Int(EPERM), Int(EROFS)]) {
+            return "macOS didn't allow it, or the drive is read-only. Next: check that the machine's drive is connected and can be written to, then try again."
+        }
+        return "Details are in the diagnostic log. Next: try again. If it fails again, choose Help, then Report a Problem."
     }
 
     static func removeFolder(vmDirectory dir: URL, tag: String) {
@@ -747,7 +782,7 @@ nonisolated enum RestorePoints {
     static func restore(_ point: RestorePoint, vmDirectory dir: URL, currentSecureBoot: Bool,
                         afterRollback: () async -> Void = {}) async throws {
         guard !point.incomplete else {
-            throw RestorePointError.tool("This restore point is incomplete: its firmware settings and TPM weren't saved with it, so restoring it would leave Windows asking for its BitLocker recovery key. Next: delete it.")
+            throw RestorePointError.tool("This restore point is incomplete: the machine's start-up settings and its security chip, the TPM, weren't saved with it, so restoring it would leave Windows asking for its BitLocker recovery key. Next: delete it.")
         }
         guard point.secureBoot == currentSecureBoot else {
             throw RestorePointError.secureBootMismatch(madeWithSecureBoot: point.secureBoot)
@@ -759,7 +794,7 @@ nonisolated enum RestorePoints {
             throw RestorePointError.tool("That restore point isn't on the disk any more, or the disk couldn't be read, so nothing was changed.")
         }
         for file in [disk(dir), secondDrive(dir)].compactMap({ $0 }) where !FileManager.default.isWritableFile(atPath: file.path) {
-            throw RestorePointError.tool("\(file.lastPathComponent) can't be written to, so nothing was changed.")
+            throw RestorePointError.tool("The machine's disk can't be written to, so nothing was changed. Next: check that its drive is connected and isn't read-only.")
         }
         // ORDER (2026-10-26, code audit): this used to delete the live
         // firmware settings and TPM, then copy the saved ones, after the
@@ -783,7 +818,8 @@ nonisolated enum RestorePoints {
             }
         } catch {
             for item in staged { try? fm.removeItem(at: item.fresh) }
-            throw RestorePointError.tool("The restore point's firmware settings couldn't be copied, so nothing was changed: \(error.localizedDescription)")
+            AVMLog.write("Guest House: RestorePoints — the point's firmware files couldn't be copied: \(error.localizedDescription)")
+            throw RestorePointError.tool("The restore point's start-up settings couldn't be copied, so nothing was changed. \(whyNotWritten(error))")
         }
         defer { for item in staged { try? fm.removeItem(at: item.fresh) } }
         // The second drive first, with a way back (2026-11-09, fifth audit
@@ -864,7 +900,7 @@ nonisolated enum RestorePoints {
     /// something (check: 0 fine, 1 couldn't, 2 corrupt, 3 leaks).
     static func qemuImgStatus(_ arguments: [String]) async -> (Int32, String) {
         guard let tool = Bundle.main.resourceURL?.appendingPathComponent("qemu-img"),
-              FileManager.default.isExecutableFile(atPath: tool.path) else { return (1, "qemu-img is missing from Guest House.") }
+              FileManager.default.isExecutableFile(atPath: tool.path) else { return (1, "Part of Guest House is missing: the tool that makes and checks disks.") }
         return await Task.detached(priority: .userInitiated) { () -> (Int32, String) in
             let process = Process()
             process.executableURL = tool
@@ -910,7 +946,8 @@ nonisolated enum RestorePoints {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try label.write(to: folder.appendingPathComponent("label.txt"), atomically: true, encoding: .utf8)
         } catch {
-            throw RestorePointError.tool("The new name could not be saved: \(error.localizedDescription)")
+            AVMLog.write("Guest House: RestorePoints — the new label couldn't be written: \(error.localizedDescription)")
+            throw RestorePointError.tool("The new name could not be saved. \(whyNotWritten(error))")
         }
         // Named by the user, it's theirs (2026-11-05 audit): Guest House's tidy-up marks
         // go, or the point was still deleted two restores later.
@@ -947,7 +984,11 @@ nonisolated enum RestorePoints {
     /// moment to exit after the machine reads as stopped.
     static func waitUntilDiskIsFree(vmDirectory dir: URL, seconds: Int = 30) async -> Bool {
         for _ in 0..<(seconds * 2) {
-            if (try? await qemuImg(["info", disk(dir).path])) != nil { return true }
+            // 2026-12-09, review of the tenth audit's fixes: by its status,
+            // which writes nothing. qemuImg now logs each failure with
+            // qemu-img's words, and a held lock is what this waits out, so
+            // one Restore put up to sixty of those lines in the log.
+            if await qemuImgStatus(["info", disk(dir).path]).0 == 0 { return true }
             try? await Task.sleep(for: .milliseconds(500))
         }
         return false
@@ -962,7 +1003,7 @@ nonisolated enum RestorePoints {
     static func qemuImg(_ arguments: [String]) async throws -> String {
         guard let tool = Bundle.main.resourceURL?.appendingPathComponent("qemu-img"),
               FileManager.default.isExecutableFile(atPath: tool.path) else {
-            throw RestorePointError.tool("qemu-img is missing from Guest House, so restore points can't be used.")
+            throw RestorePointError.tool("Part of Guest House is missing, the tool that makes and checks disks, so restore points can't be used. Next: install Guest House again.")
         }
         return try await Task.detached(priority: .userInitiated) { () throws -> String in
             let process = Process()
@@ -977,7 +1018,24 @@ nonisolated enum RestorePoints {
             process.waitUntilExit()
             guard process.terminationStatus == 0 else {
                 let detail = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                throw RestorePointError.tool("qemu-img said: \(detail.isEmpty ? "exit \(process.terminationStatus)" : detail)")
+                // qemu-img's own words to the log, and a plain sentence to the
+                // user (2026-12-09, WCAG audit W4, 3.3.1): they were said aloud.
+                AVMLog.write("Guest House: RestorePoints — qemu-img \(arguments.first ?? "") failed (status \(process.terminationStatus)): \(detail)")
+                let text = detail.lowercased()
+                // 2026-12-09, review of the tenth audit's fixes: qemu-img's
+                // own two lines for a held lock ('Failed to get "write"
+                // lock', 'Is another process using the image'). Any "lock"
+                // also matched "block" and the path qemu-img quotes, so a
+                // disk it couldn't open on a drive called Blockstore, or
+                // in the home folder of an account with "lock" in its name,
+                // was said to be in use, whatever the reason.
+                if (text.contains("failed to get") && text.contains("\" lock")) || text.contains("is another process using") {
+                    throw RestorePointError.tool("The machine's disk is in use: the machine is running, or another app has the disk open.")
+                }
+                if text.contains("no space left") {
+                    throw RestorePointError.tool("The drive the machine is kept on is full.")
+                }
+                throw RestorePointError.tool("Guest House's disk tool couldn't do it. Details are in the diagnostic log. To send it, choose Help, then Report a Problem.")
             }
             return String(decoding: outData, as: UTF8.self)
         }.value

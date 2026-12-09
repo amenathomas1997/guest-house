@@ -57,7 +57,7 @@ extension VMManager {
             return
         }
         guard let confined = await agentIsConfined() else {
-            Announcer.shared.announce("\(machine)'s guest agent isn't answering. Next: wait for it to finish starting, then try again.", tone: .failure)
+            Announcer.shared.announce("Guest House's agent in \(machine) isn't answering. Next: wait for \(machine) to finish starting, then try again.", tone: .failure)
             return
         }
         guard confined else {
@@ -67,7 +67,7 @@ extension VMManager {
         if askFirst {
             let alert = NSAlert()
             alert.messageText = "Repair \(machine) for Guest House?"
-            alert.informativeText = "\(machine) was installed by an older Guest House, so it can't receive files or set up Remote Desktop. Guest House will type one command in \(machine), and \(machine) will ask for your password. \(machine) must be signed in, on its desktop."
+            alert.informativeText = "\(machine) was installed by an older Guest House, so it can't receive files or set up Remote Desktop. Guest House will type one command in \(machine), and \(machine) will ask for your password. The command changes one security setting in \(machine), so that Guest House's agent there is allowed to run commands, which Send File and Remote Desktop need. Your screen reader in \(machine) may read the command out as it is typed. \(machine) must be signed in, on its desktop."
             alert.addButton(withTitle: "Repair")
             alert.addButton(withTitle: "Cancel")
             guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -78,7 +78,7 @@ extension VMManager {
         // Before any key (audit of 2026-11-10 #10, and its review).
         if let layout = await keyboardLayoutIfNotUS() {
             AVMLog.write("Guest House: Repair — not typed: the machine's keyboard layout is \(layout)")
-            Announcer.shared.announce("\(machine)'s keyboard isn't a US one, and Guest House can only type the repair on a US keyboard. Next: report the problem from the Help menu.", tone: .failure)
+            Announcer.shared.announce("\(machine)'s keyboard isn't a US one, and Guest House can only type the repair on a US keyboard. Next: choose Help, then Report a Problem.", tone: .failure)
             return
         }
         Announcer.shared.announce("Typing the repair in \(machine).", tone: .info)

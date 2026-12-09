@@ -145,7 +145,7 @@ enum DiagnosticLogExporter {
             Announcer.shared.announce("Diagnostic log saved to \(destination.lastPathComponent) in \(place).", tone: .success)
         } catch {
             AVMLog.write("Diagnostics — FAILED to save log bundle: \(error.localizedDescription)")
-            Announcer.shared.announce("Saving the diagnostic log failed. \(error.localizedDescription)", tone: .failure)
+            Announcer.shared.announce("Saving the diagnostic log failed. \(error.localizedDescription) Next: save it again and choose another folder, such as Desktop.", tone: .failure)
         }
     }
 

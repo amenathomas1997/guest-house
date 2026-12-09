@@ -27,6 +27,12 @@ enum UpdateTestJob {
 
     static func runIfAsked(arguments: [String] = CommandLine.arguments) {
         guard arguments.contains(flag) else { return }
+        // Never as Guest House itself (2026-12-09, tenth audit #6.10): the
+        // job writes Sparkle's settings, and those would be the user's own.
+        guard Bundle.main.bundleIdentifier != "com.fullcircleat.GuestHouse" else {
+            print("FAILED: the update test must run from a copy with its own identifier. Next: run Tools/test-update.sh.")
+            exit(1)
+        }
         AVMLog.useTestLogFolder()
         let feed = arguments.firstIndex(of: "--feed").flatMap { arguments.indices.contains($0 + 1) ? arguments[$0 + 1] : nil }
         Task { @MainActor in

@@ -131,7 +131,7 @@ nonisolated enum WindowsAppManifest {
                       let type = value("InstallerType", entry)?.lowercased(),
                       value("NestedInstallerType", entry) == nil,
                       let link = entry["InstallerUrl"].flatMap(URL.init(string:)), link.scheme == "https",
-                      entry["InstallerSha256"]?.count == 64,
+                      isSHA256(entry["InstallerSha256"]),
                       arguments(type: type, silent: value("Silent", entry), scope: value("Scope", entry)) != nil else { return false }
                 let scope = value("Scope", entry)?.lowercased()
                 return scope == nil || scope == "machine"
@@ -147,6 +147,14 @@ nonisolated enum WindowsAppManifest {
             return WindowsAppInstaller(url: link, sha256: sha.uppercased(), type: type, arguments: arguments, successCodes: [0, 3010, 1641] + codes)
         }
         return nil
+    }
+
+    /// 64 hexadecimal digits and nothing else (2026-12-09, tenth audit #2.5):
+    /// only its length was checked, and it goes into the script's text.
+    static func isSHA256(_ text: String?) -> Bool {
+        guard let text else { return false }
+        let digits = text.unicodeScalars
+        return digits.count == 64 && digits.allSatisfy { $0.isASCII && $0.properties.isASCIIHexDigit }
     }
 
     /// The manifest's own silent switches, else what its kind of installer takes.
@@ -214,7 +222,27 @@ nonisolated enum WindowsAppManifest {
     /// `AVM-INSTALL ok CODE`, `AVM-INSTALL failed CODE`, `AVM-INSTALL checksum`
     /// or `AVM-INSTALL download`.
     static func script(_ installer: WindowsAppInstaller) -> String {
-        func quoted(_ text: String) -> String { "'" + text.replacingOccurrences(of: "'", with: "''") + "'" }
+        // 2026-12-09, tenth audit #2.5: only the plain apostrophe was
+        // doubled, and by whole characters. PowerShell also ends a
+        // single-quoted string at U+2018, U+2019, U+201A and U+201B (fourth
+        // audit of 2026-10-28), and an apostrophe with a combining mark
+        // after it is another character to Swift, so it wasn't doubled
+        // (audit of 2026-11-10 #19). Now each of the five is doubled, code
+        // point by code point; a manifest's switches with a typographic
+        // quote in them ended the string and stopped the install.
+        func quoted(_ text: String) -> String {
+            let quotes: Set<Unicode.Scalar> = ["'", "\u{2018}", "\u{2019}", "\u{201A}", "\u{201B}"]
+            var doubled = String.UnicodeScalarView()
+            for scalar in text.unicodeScalars {
+                doubled.append(scalar)
+                if quotes.contains(scalar) { doubled.append(scalar) }
+            }
+            var all = String.UnicodeScalarView()
+            all.append("'")
+            all.append(contentsOf: doubled)
+            all.append("'")
+            return String(all)
+        }
         let kind = installer.type == "msi" || installer.type == "wix" ? "msi" : "exe"
         return """
         $ProgressPreference = 'SilentlyContinue'; $ErrorActionPreference = 'Stop'

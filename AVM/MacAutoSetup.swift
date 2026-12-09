@@ -108,7 +108,7 @@ enum MacAutoSetup {
         guard isAvailable,
               let serverClass = NSClassFromString("_VZVNCServer"),
               let passwordClass = NSClassFromString("_VZVNCAuthenticationSecurityConfiguration") else {
-            say("This Mac's Virtualization can't set macOS up automatically. Finish Setup Assistant yourself: give macOS the keyboard, wait on its first screen, and press Escape when it offers VoiceOver.")
+            say("This Mac's Virtualization can't set macOS up automatically. Finish Setup Assistant yourself: enter macOS, wait on its first screen, and press Escape when it offers VoiceOver.")
             return false
         }
         let vncPassword = String((0..<8).map { _ in "abcdefghijkmnpqrstuvwxyz23456789".randomElement()! })

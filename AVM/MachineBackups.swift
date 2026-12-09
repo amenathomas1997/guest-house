@@ -31,7 +31,15 @@ final class MachineBackups {
         guard let store = VMStore.shared else { return }
         let due = store.configurations.filter { BackupSchedule.isDue(every: $0.backupEvery, last: $0.lastBackup, now: now) }
         guard !due.isEmpty else { return }
-        guard let path = UserDefaults.standard.string(forKey: BackupSchedule.folderKey), FileManager.default.fileExists(atPath: path) else {
+        // 2026-12-09, tenth audit #1.19: looked for off the main actor. On a
+        // sleeping disk or a slow share the look can take seconds, and held
+        // up Guest House's speech once an hour.
+        let chosen = UserDefaults.standard.string(forKey: BackupSchedule.folderKey)
+        var isThere = false
+        if let chosen {
+            isThere = await Task.detached(priority: .utility) { FileManager.default.fileExists(atPath: chosen) }.value
+        }
+        guard let path = chosen, isThere else {
             if toldNoFolder.map({ now.timeIntervalSince($0) > 86_400 }) ?? true {
                 toldNoFolder = now
                 Announcer.shared.announce("Guest House couldn't back up \(due[0].name): its backup folder isn't there. Next: connect the drive, or choose a folder in the machine's Settings, under Startup and Recovery.", tone: .failure)

@@ -197,7 +197,7 @@ final class BluetoothDevices: ObservableObject {
             return .stopped
         }
         if case .failure(.notEnabled(.requiresApproval)) = held {
-            say("\(device.name) goes to \(machine.machineName) once Guest House's helper is allowed in Login Items.", tone: .info)
+            say("\(device.name) goes to \(machine.machineName) once Guest House's helper is allowed: in System Settings, under General, then Login Items and Extensions.", tone: .info)
             let approved = await USBHelperClient.shared.waitForApproval(while: {
                 waitEnded = cantTakeIt()
                 return waitEnded == nil
@@ -250,7 +250,7 @@ final class BluetoothDevices: ObservableObject {
                 case .stopped?:
                     say("\(device.name) stayed on the Mac: \(machine.machineName) stopped before Guest House's helper was allowed.", tone: .info)
                 case .notApproved?:
-                    say("\(device.name) stayed on the Mac: Guest House's helper wasn't allowed in time. Allow Guest House in Login Items, then send it again from Bluetooth Devices.", tone: .info)
+                    say("\(device.name) stayed on the Mac: Guest House's helper wasn't allowed in time. Next: in System Settings, under General, then Login Items and Extensions, allow Guest House, then send it again from Bluetooth Devices.", tone: .info)
                 case nil:
                     if machine.isSaving {
                         say("\(machine.machineName) is being saved, so \(device.name) stays on the Mac.", tone: .info)
@@ -633,9 +633,13 @@ struct BluetoothDevicesView: View {
     @State private var problem: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): scrolls when it is
+        // taller than the screen has room for, as with many devices or a
+        // larger text size, the buttons kept in view (SheetScroll,
+        // LinuxISODownload.swift).
+        SheetScroll(minWidth: 480) {
             Text("Bluetooth Devices")
-                .font(.title2)
+                .font(TextSize.font(.title2))
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityHeading(.h1)
             Text("Send a Bluetooth braille display, game controller or other device to \(machine.machineName), without a USB port. While it's there, your Mac doesn't use it. A keyboard is better chosen as Keyboard for Windows in Settings.")
@@ -654,18 +658,13 @@ struct BluetoothDevicesView: View {
                     row(device)
                 }
             }
-
-            HStack {
-                Button("Look Again") { Task { await look() } }
-                    .accessibilityHint("Lists the Bluetooth devices connected to your Mac now")
-                    .disabled(looking)
-                Spacer()
-                Button("Done") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
-            }
+        } buttons: {
+            Button("Look Again") { Task { await look() } }
+                .accessibilityHint("Lists the Bluetooth devices connected to your Mac now")
+                .disabled(looking)
+            Button("Done") { dismiss() }
+                .keyboardShortcut(.cancelAction)
         }
-        .padding(24)
-        .frame(minWidth: 480)
         .task { await look() }
     }
 
@@ -677,13 +676,18 @@ struct BluetoothDevicesView: View {
         let holder = bluetooth.attached[device.id]?.machine?.machineName ?? machine.machineName
         return HStack {
             Text("\(device.name), \(kind). \(inMachine ? "In \(holder)" : "On the Mac").")
+                .fixedSize(horizontal: false, vertical: true)
             Spacer()
+            // 2026-12-09, WCAG audit F6 (2.5.3): each button's name for
+            // VoiceOver starts with the words shown on it, and the device
+            // follows ("Return to Mac, Mantis Q40"; it was "Return Mantis
+            // Q40 to the Mac"), so Voice Control finds it by what is seen.
             if inMachine {
                 Button("Return to Mac") { run(device.id) { await bluetooth.detach(device.id) } }
-                    .accessibilityLabel("Return \(device.name) to the Mac")
+                    .accessibilityLabel("Return to Mac, \(device.name)")
             } else {
                 Button("Send to \(machine.machineName)") { run(device.id) { await bluetooth.attach(device, to: machine) } }
-                    .accessibilityLabel("Send \(device.name) to \(machine.machineName)")
+                    .accessibilityLabel("Send to \(machine.machineName), \(device.name)")
                     .accessibilityHint("Your Mac stops using it while it's there.")
             }
         }
@@ -717,8 +721,14 @@ struct BluetoothDevicesView: View {
             case .notStarting:
                 problem = "Guest House's helper isn't starting. In System Settings, under General, then Login Items and Extensions, turn Guest House off and on again under Allow in the Background, then quit and reopen Guest House."
             default:
-                problem = "Guest House couldn't list Bluetooth devices. Reason: \(error)."
-                Announcer.shared.announce("Guest House couldn't list Bluetooth devices. Reason: \(error)", tone: .failure)
+                // 2026-12-09, WCAG audit, words 4 (3.3.3): in plain words,
+                // with what to do next. "Reason: \(error)" showed and said
+                // the program's own error value, such as "listBluetooth:
+                // kIOReturnNotPermitted"; that is in the log now.
+                AVMLog.write("Bluetooth Devices: the list couldn't be read — \(error)", category: "USBHelper")
+                let words = "Guest House couldn't list Bluetooth devices: its helper, the part that reaches them, gave an answer Guest House couldn't use. Next: choose Look Again. If it fails again, choose Restart USB Helper in the Virtual Machines list, then Look Again."
+                problem = words
+                Announcer.shared.announce(words, tone: .failure)
             }
         }
         looking = false

@@ -94,7 +94,10 @@ final class WindowsAutoDownloader: NSObject, ObservableObject {
         case .downloading:
             guard expected > 0 else { return "Windows: \(LinuxISODownloader.size(received)) so far." }
             return "Windows: \(Int(Double(received) / Double(expected) * 100)) percent, \(LinuxISODownloader.size(received)) of \(LinuxISODownloader.size(expected))."
-        case .verifying: return "Checking the download against Microsoft's checksum."
+        // 2026-12-09, WCAG audit F19 and words 4 and 9: in this file
+        // "checksum" is said in plain words, a failure ends with what to do
+        // next, and the installer's file name is shown, not spoken.
+        case .verifying: return "Checking that the download arrived undamaged."
         case .building(let step): return step
         case .finished(let url): return "Ready: \(url.lastPathComponent)."
         case .failed(let message): return message
@@ -115,7 +118,7 @@ final class WindowsAutoDownloader: NSObject, ObservableObject {
                 try await find()
             } catch {
                 guard !Task.isCancelled else { return }
-                fail("Guest House couldn't get Windows from Microsoft. Reason: \(error.localizedDescription) Check the Mac's internet connection, then try again.")
+                fail("Guest House couldn't get Windows from Microsoft. Reason: \(error.localizedDescription) Next: check the Mac's internet connection, then try again.")
             }
         }
     }
@@ -251,7 +254,7 @@ final class WindowsAutoDownloader: NSObject, ObservableObject {
         let tenth = Int(Double(bytes) / Double(total) * 10)
         if tenth > lastTenth, tenth < 10 {
             lastTenth = tenth
-            Announcer.shared.announce(spokenProgress, tone: .info)
+            Announcer.shared.announce(spokenProgress, tone: .info, progress: true)
         }
     }
 
@@ -285,7 +288,7 @@ final class WindowsAutoDownloader: NSObject, ObservableObject {
         }
         guard let temporary, let work, let offer else {
             if let temporary { try? FileManager.default.removeItem(at: temporary) }
-            fail("The Windows download stopped. Reason: \(error ?? "unknown") Try again.")
+            fail("The Windows download stopped. Reason: \(error ?? "unknown") Next: try the download again.")
             return
         }
         let esd = work.appendingPathComponent(offer.fileName)
@@ -293,7 +296,7 @@ final class WindowsAutoDownloader: NSObject, ObservableObject {
             try FileManager.default.moveItem(at: temporary, to: esd)
         } catch {
             try? FileManager.default.removeItem(at: temporary)
-            fail("Guest House couldn't keep the download. Reason: \(error.localizedDescription)")
+            fail("Guest House couldn't keep the download. Reason: \(error.localizedDescription) Next: check that the Mac's disk has about 20 gigabytes free, then try the download again.")
             return
         }
         job = Task { await verifyAndBuild(esd, offer: offer, work: work) }
@@ -311,7 +314,7 @@ final class WindowsAutoDownloader: NSObject, ObservableObject {
         }.value
         guard !Task.isCancelled else { return }
         guard sha1 == offer.sha1 else {
-            fail("The download didn't match Microsoft's checksum, so Guest House deleted it. Try again.")
+            fail("The download arrived damaged or incomplete: it didn't match the checksum, a number Microsoft publishes to check the file by. Guest House deleted it. Next: try the download again.")
             return
         }
         do {
@@ -319,11 +322,11 @@ final class WindowsAutoDownloader: NSObject, ObservableObject {
             cleanUp()
             phase = .finished(iso)
             AVMLog.write("Windows download: \(iso.lastPathComponent) made from \(offer.fileName)")
-            Announcer.shared.announce("Windows 11 for ARM is ready: \(iso.lastPathComponent), in Downloads. It's chosen as the installer.", tone: .success)
+            Announcer.shared.announce("The Windows installer is ready. It's in Downloads, and chosen as the installer.", tone: .success)
             onReady?(iso)
         } catch {
             guard !Task.isCancelled else { return }
-            fail("Guest House couldn't make the Windows installer. Reason: \(error.localizedDescription)")
+            fail("Guest House couldn't make the Windows installer. Reason: \(error.localizedDescription) Next: try the download again, or choose Use Microsoft's Page Instead.")
         }
     }
 

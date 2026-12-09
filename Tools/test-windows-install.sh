@@ -65,7 +65,8 @@ info() { echo "   $1"; }
 fail() {
     echo "FAILED: $1"
     if [ $# -ge 2 ]; then echo "Next: $2"; fi
-    command -v say >/dev/null && say "The install test failed." || true
+    # A minute at most (2026-12-09): with the Mac's sound output not answering, say waited without end and the script with it.
+    command -v say >/dev/null && perl -e 'alarm shift; exec @ARGV' 60 say "The install test failed." || true
     exit 1
 }
 
@@ -87,6 +88,18 @@ done
 WORK="${REUSE:-$HOME/Library/Caches/AVM-build/install-test-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$WORK/tpm"
 chmod 700 "$WORK"
+# 2026-12-09, tenth audit #6.16 (and the audit of 2026-11-05, #29): until
+# this install has passed, the folder holds a file saying it is unfinished.
+# Tools/run-all-tests.sh takes the newest install-test-* folder for its
+# Windows machine: it took one still installing, failed on the locked disk,
+# and its clean-up then stopped this QEMU an hour into its run; and it took
+# an install that had failed, kept here under the same name. It leaves a
+# folder with this file alone. A --reuse folder is the caller's machine and
+# isn't marked; one that was marked loses the mark when this run passes.
+UNFINISHED="$WORK/.avm-install-unfinished"
+if [ -z "$REUSE" ]; then
+    echo "This install has not passed. Tools/run-all-tests.sh does not use the machine while this file is here." > "$UNFINISHED"
+fi
 QMP="$WORK/qmp.sock"
 QEMU_PID=""
 TPM_PID=""
@@ -157,6 +170,12 @@ PY
         rm -rf "$WORK"
     else
         echo "   The test machine is kept in $WORK"
+        if [ "$RESULT" = "0" ]; then
+            # Passed and kept: from now on it is a test machine (tenth audit #6.16).
+            rm -f "$UNFINISHED"
+        elif [ -e "$UNFINISHED" ]; then
+            echo "   It is marked unfinished, so Tools/run-all-tests.sh will not take it for its test machine."
+        fi
     fi
 }
 trap cleanup EXIT
@@ -527,7 +546,7 @@ ELAPSED=$(( ($(date +%s) - START) / 60 ))
 if [ "$MISSING" = "0" ]; then
     RESULT=0
     echo; echo "PASSED in $ELAPSED minutes."
-    command -v say >/dev/null && say "The install test passed." || true
+    command -v say >/dev/null && perl -e 'alarm shift; exec @ARGV' 60 say "The install test passed." || true
 else
     screenshot
     fail "Windows installed, but something above is missing." "See $WORK/screen.png."

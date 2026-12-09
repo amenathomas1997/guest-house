@@ -73,6 +73,17 @@ struct AVMApp: App {
         // writer already handles (avmctl's server, QMP once QEMU has died,
         // the guest agent).
         signal(SIGPIPE, SIG_IGN)
+        // What is typed into Guest House is kept as typed (2026-12-09,
+        // review of the WCAG fixes): with the Mac's smart quotes and dashes
+        // on, a password shown in a plain field (Show the password) had its
+        // quotes curled and two hyphens made a dash, in both fields alike,
+        // so they matched and could not be typed at the machine's sign-in.
+        // Names and paths are as literal. In Guest House's own settings:
+        // a registered default would lose to the Mac-wide setting.
+        for key in ["NSAutomaticQuoteSubstitutionEnabled", "NSAutomaticDashSubstitutionEnabled",
+                    "NSAutomaticTextReplacementEnabled", "NSAutomaticSpellingCorrectionEnabled"] {
+            UserDefaults.standard.set(false, forKey: key)
+        }
         ControlClient.runIfAsked()
         AccessibilityAudit.runIfAsked()
         InstallMediaJob.runIfAsked()
@@ -98,6 +109,8 @@ struct AVMApp: App {
             ContentView()
                 .environmentObject(vmStore)
                 .environmentObject(focusLock)
+                // Guest House's own text size (2026-12-09, WCAG audit F10).
+                .textSizeRoot()
         }
         .windowStyle(.automatic)
         .commands {
@@ -109,7 +122,15 @@ struct AVMApp: App {
             // with only a machine's window up, nothing could open it, and
             // menu commands that need it waited for good. It also hands
             // SwiftUI's window opener to comeForward and DashboardCommand.
-            CommandGroup(before: .windowList) { ShowDashboardCommand() }
+            CommandGroup(before: .windowList) {
+                ShowDashboardCommand()
+                // Recent Messages (2026-12-09, WCAG audit W1 and F7: 4.1.3,
+                // 1.1.1; RecentMessages.swift): everything Guest House has
+                // said, as text a braille display can read. In the Window
+                // menu because it is a window; Command-Shift-J was free.
+                Button("Recent Messages") { RecentMessages.show() }
+                    .keyboardShortcut("j", modifiers: [.command, .shift])
+            }
 
             // Check for Updates… (application menu, after About Guest House) — ADDED
             // 2026-08-16. Placement is the macOS convention and therefore the
@@ -343,8 +364,10 @@ struct AVMApp: App {
                     AVMLog.write("Guest House: Start Virtual Machine menu — posting start request to ContentView.")
                     DashboardCommand.post(.avmStartVMFromMenu, object: nil)
                 }
+                // Never disabled (2026-12-09, tenth audit, dead code: it was
+                // disabled by VMActivity.canStart, always true since several
+                // machines can run at once, 2026-10-27).
                 .keyboardShortcut("s", modifiers: [.command, .shift])
-                .disabled(!activity.canStart)
 
                 if vmStore.configurations.count > 1 {
                     Menu("Start") {
@@ -355,7 +378,6 @@ struct AVMApp: App {
                             }
                         }
                     }
-                    .disabled(!activity.canStart)
                 }
 
                 Button(macGuest.runningID != nil && !activity.isRunningOrPaused ? "Enter macOS" : "Enter \(focusLock.guestName)") {
@@ -405,6 +427,29 @@ struct AVMApp: App {
                     DashboardCommand.post(.avmSpeakStatusFromMenu, object: nil)
                 }
                 .keyboardShortcut("i", modifiers: [.command, .shift])
+
+                // Say Last Message Again, Say Held Messages and Stop Speaking
+                // (2026-12-09, WCAG audit W2: 2.2.3, 2.2.4; F9: 2.2.4, 3.2.5;
+                // F3 and W3: 1.4.2). A spoken line could not be heard twice,
+                // nothing could be put off until asked for, and nothing
+                // stopped the system voice. Never dimmed: each says what it
+                // found. Command-Option-Shift with A, N and X were free on
+                // the Mac, and mean nothing to Windows or Linux as the
+                // Windows key with Alt and Shift. To work while the keyboard
+                // is in a machine, their key codes (0, 45 and 7) have to be
+                // in AVMKeysInMachine.withOption (GuestWatchLogic.swift).
+                Button("Say Last Message Again") {
+                    Announcer.shared.sayLastMessageAgain()
+                }
+                .keyboardShortcut("a", modifiers: [.command, .option, .shift])
+                Button("Say Held Messages") {
+                    Announcer.shared.sayHeldMessages()
+                }
+                .keyboardShortcut("n", modifiers: [.command, .option, .shift])
+                Button("Stop Speaking") {
+                    Announcer.shared.stopSpeaking()
+                }
+                .keyboardShortcut("x", modifiers: [.command, .option, .shift])
 
                 // Read Screen (2026-10-30, ReadScreen.swift): for screens no
                 // guest screen reader reads, such as Setup and recovery pages.
@@ -569,6 +614,11 @@ struct AVMApp: App {
                 }
                 .disabled(!activity.isRunning)
 
+                // Keep in Dock and Applications, for every open or kept
+                // Windows app (2026-12-09, tenth audit #3.4: since 0.4.63
+                // the app's own small window rarely shows).
+                WindowsAppsInDockMenu()
+
                 Button("Attach USB Device…") {
                     AVMLog.write("Guest House: Attach USB Device menu — posting request to ContentView.", category: "USBHelper")
                     DashboardCommand.post(.avmAttachUSBFromMenu, object: nil)
@@ -624,6 +674,33 @@ struct AVMApp: App {
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled(!activity.isRunning)
+
+                // Pause, Resume, Save, Shut Down and Force Stop (2026-12-09,
+                // WCAG audit hand check H4, 2.1.1 and 2.1.3): they were
+                // buttons in the list only, so without VoiceOver or macOS's
+                // Keyboard navigation no key reached them. They act on the
+                // machine in front, as the rest of this menu does, and are
+                // dimmed by its state. "Shut Down", never "Stop", for the
+                // normal end of a machine (advisory A1). No key combos:
+                // one wrong key must not end a machine.
+                let onlyMacOS = macGuest.runningID != nil && !activity.isRunningOrPaused
+                let machine = onlyMacOS ? "macOS" : focusLock.guestName
+                let canForceStop: Bool = {
+                    switch activity.state {
+                    case .running, .paused, .stopping, .starting: return true
+                    case .stopped, .error: return macGuest.runningID != nil
+                    }
+                }()
+                Button("Pause \(machine)") { MachineMenuActions.pause() }
+                    .disabled(!activity.isRunning)
+                Button("Resume \(machine)") { MachineMenuActions.resume() }
+                    .disabled(activity.state != .paused)
+                Button("Save \(machine)") { MachineMenuActions.save() }
+                    .disabled(!activity.isRunningOrPaused && macGuest.runningID == nil)
+                Button("Shut Down \(machine)") { MachineMenuActions.shutDown() }
+                    .disabled(!activity.isRunningOrPaused && macGuest.runningID == nil)
+                Button("Force Stop \(machine)…") { MachineMenuActions.forceStop() }
+                    .disabled(!canForceStop)
 
                 Divider()
 
@@ -704,6 +781,19 @@ struct AVMApp: App {
                 Button("What's New in Guest House") {
                     ReleaseNotes.showRecent()
                 }
+                // Words Guest House Uses (2026-12-09, WCAG audit F19 and W8:
+                // 3.1.3, 3.1.4; Glossary.swift): what ISO, TPM, QEMU and the
+                // rest mean, inside the app.
+                Button("Words Guest House Uses") {
+                    Glossary.show()
+                }
+                // Guest House Guide (2026-12-09, WCAG audit W14: 3.2.6, 3.3.5;
+                // HelpGuide.swift): the guide in a window of Guest House's
+                // own when it is inside the app, and on the web, said first,
+                // when it is not.
+                Button("Guest House Guide") {
+                    HelpGuide.open()
+                }
                 // Command-Option for Control-Alt (2026-11-16, ControlAltStandIn): the
                 // user proved it with real keys and asked that people be told better.
                 Button("Control-Alt Keys with VoiceOver On") {
@@ -756,6 +846,153 @@ struct AVMApp: App {
                 .environmentObject(vmStore)
                 .environmentObject(updater)
         }
+        // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): Settings can be made
+        // larger; its smallest size is its content's (AppPreferencesView).
+        .windowResizability(.contentMinSize)
+    }
+}
+
+// MARK: - Pause, Resume, Save, Shut Down and Force Stop from the menu bar
+
+/// The Virtual Machine menu's Pause, Resume, Save, Shut Down and Force Stop
+/// (2026-12-09, WCAG audit hand check H4: 2.1.1, 2.1.3). The same actions,
+/// questions and spoken results as the buttons under a machine in the list
+/// (ContentView's QEMUMachineRow), for the machine in front; a macOS machine
+/// when it is the only one running. Each says why when it can't act.
+@MainActor
+enum MachineMenuActions {
+    /// The Windows or Linux machine in front, if it is in one of these states.
+    private static func current(_ states: [VMRuntimeState]) -> VMSession? {
+        guard let session = VMSession.current, states.contains(session.vmState) else { return nil }
+        return session
+    }
+
+    private static var macOSName: String? {
+        guard let id = MacGuestRunner.shared.runningID else { return nil }
+        return VMStore.shared?.configurations.first { $0.id == id }?.name ?? "macOS"
+    }
+
+    /// An error's words with no full stop, for "Reason: … ."
+    private static func reason(_ error: Error) -> String {
+        let words = error.localizedDescription
+        return words.hasSuffix(".") ? String(words.dropLast()) : words
+    }
+
+    static func pause() {
+        guard let session = current([.running]) else { NSSound.beep(); return }
+        let name = session.configuration.name
+        // Not during a save, as the list's Pause.
+        guard !session.isSaving else {
+            Announcer.shared.announce("\(name) is being saved, so it can't be paused now.", tone: .info)
+            return
+        }
+        AVMLog.write("Guest House: Pause menu — pausing '\(name)'.")
+        Task { @MainActor in
+            do {
+                // What the pause came to, in its own words (2026-12-09,
+                // review of the fixes): paused, paused already, or kept
+                // paused past the Mac's sleep.
+                Announcer.shared.announce(try await session.pause().words(machine: name), tone: .info)
+            } catch {
+                Announcer.shared.announce("\(name) couldn't be paused. Reason: \(reason(error)). Next: try again, or use Force Stop.", tone: .failure)
+            }
+        }
+    }
+
+    static func resume() {
+        guard let session = current([.paused]) else { NSSound.beep(); return }
+        let name = session.configuration.name
+        guard !session.isSaving else {
+            Announcer.shared.announce("\(name) is being saved, so it can't be resumed now.", tone: .info)
+            return
+        }
+        AVMLog.write("Guest House: Resume menu — resuming '\(name)'.")
+        Task { @MainActor in
+            do {
+                try await session.resume()
+                Announcer.shared.announce("\(name) is running again.", tone: .success)
+            } catch {
+                Announcer.shared.announce("\(name) couldn't be resumed. Reason: \(reason(error)). Next: try again, or use Force Stop.", tone: .failure)
+            }
+        }
+    }
+
+    static func save() {
+        if let session = current([.running, .paused]) {
+            let name = session.configuration.name
+            if session.configuration.isATemplate {
+                Announcer.shared.announce("\(name) is a template, and a template can't be saved as it is. Next: use Shut Down.", tone: .info)
+                return
+            }
+            // A save or a restore point already under way: saveAndStop
+            // waits for the one and says the other.
+            guard session.canSave || session.isSaving else {
+                Announcer.shared.announce("\(name) can't be saved as it is right now. Save works once its system is installed, and not with 3D graphics on. Next: use Shut Down.", tone: .info)
+                return
+            }
+            AVMLog.write("Guest House: Save menu — saving '\(name)'.")
+            Task { @MainActor in await session.saveAndStop() }
+        } else if let name = macOSName {
+            guard MacGuestRunner.shared.canSave else {
+                Announcer.shared.announce("\(name) can't be saved right now. Next: try again in a moment, or use Shut Down.", tone: .info)
+                return
+            }
+            AVMLog.write("Guest House: Save menu — saving the macOS machine.")
+            MacGuestRunner.shared.saveAndStop { _ in }
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    static func shutDown() {
+        if let session = current([.running, .paused]) {
+            let name = session.configuration.name
+            AVMLog.write("Guest House: Shut Down menu — shutting down '\(name)'.")
+            Task { @MainActor in
+                // stopGracefully waits for a save under way and says when
+                // the machine has shut down.
+                do {
+                    try await session.stopGracefully()
+                } catch {
+                    Announcer.shared.announce("\(name) could not be shut down. Reason: \(reason(error)). Next: try Shut Down again, or use Force Stop.", tone: .failure)
+                }
+            }
+        } else if macOSName != nil {
+            AVMLog.write("Guest House: Shut Down menu — asking the macOS machine to shut down.")
+            MacGuestRunner.shared.shutDown()
+        } else {
+            NSSound.beep()
+        }
+    }
+
+    static func forceStop() {
+        if let session = current([.running, .paused, .stopping, .starting]) {
+            let name = session.configuration.name
+            let wasStarting = session.vmState == .starting
+            guard confirmForceStop(guest: name) else { return }
+            // The same looks as the list's Force Stop: what changed while
+            // the question was up.
+            if wasStarting, session.vmState == .running {
+                Announcer.shared.announce("\(name) finished starting while you were asked. It's running; use Force Stop again if you still want to turn it off.", tone: .info)
+                return
+            }
+            let stoppedMeanwhile: Bool = {
+                if case .error = session.vmState { return true }
+                return session.vmState == .stopped
+            }()
+            if stoppedMeanwhile || MachineSessions.shared.session(for: session.configuration.id) !== session {
+                Announcer.shared.announce("\(name) stopped while you were asked, so there was nothing to turn off.", tone: .info)
+                return
+            }
+            session.forceStop()
+            Announcer.shared.announce("\(name) was turned off.", tone: .info)
+        } else if let name = macOSName {
+            guard confirmForceStop(guest: name) else { return }
+            // Says "was turned off" itself, or why it couldn't be.
+            MacGuestRunner.shared.forceStop()
+        } else {
+            NSSound.beep()
+        }
     }
 }
 
@@ -766,7 +1003,8 @@ struct AVMApp: App {
 /// at quit.
 ///
 /// WHY THIS WAS NECESSARY (verified by grep 2026-07-26, not assumed):
-///   FocusLockManager.cleanup() exists and has ZERO callers. Guest House had no
+///   FocusLockManager.cleanup() existed and had ZERO callers then (it is
+///   called from applicationWillTerminate since 2026-10-25). Guest House had no
 ///   NSApplicationDelegate, no
 ///   applicationWillTerminate, no lifecycle hooks of any kind. Nothing ran at
 ///   quit. For the Caps Lock remap that is not a cosmetic gap: quitting while
@@ -775,11 +1013,14 @@ struct AVMApp: App {
 ///   caps, no screen-reader modifier, and nothing connecting the symptom to
 ///   Guest House. A blind user would experience their whole machine as broken.
 ///
-/// SCOPE IS DELIBERATELY MINIMAL. This delegate does exactly two things, both
-/// Caps Lock. It does NOT wire up the two orphaned cleanup() methods, even
-/// though this is now the natural place for them — that is a separate change
-/// with separate risk (presentation options, hotkey teardown, USB device
-/// release), and one variable per run. Those remain a known loose end.
+/// SCOPE, AS IT WAS AND AS IT IS (corrected 2026-12-09, tenth audit: this
+/// said the delegate "does exactly two things, both Caps Lock" and left the
+/// cleanup() methods unwired). That was true on 2026-07-26. Since then it
+/// has also taken on: the one-copy check and the rest of launch, the quit
+/// question (applicationShouldTerminate, QuitCoordinator), the Mac's sleep
+/// (SleepCoordinator), the control server for avmctl, the hourly backups,
+/// and at quit the focus lock's cleanup(), the Windows apps' Mac apps and
+/// the Mac's VoiceOver. The Caps Lock notes below still hold.
 ///
 /// THE TWO SAFETY NETS, and why both are needed:
 ///   - applicationWillTerminate covers the ORDINARY quit (Cmd-Q, menu Quit,
@@ -1260,13 +1501,18 @@ enum QuitCoordinator {
                 UpdateAnnouncer.relaunchingForUpdate = false; return .terminateCancel
             }
         }
-        // An export or import in progress (2026-10-26): quitting stops it.
-        // Its half-made copy is a hidden folder that the next export to the
-        // same place, or the next import, clears away. Cancel is the default.
+        // An export, import or backup in progress (2026-10-26): quitting
+        // stops it. Its half-made copy is a hidden folder. An export's is
+        // cleared by the next export of that name to the same folder, a
+        // backup's by that machine's next backup, an import's by the next
+        // import. Cancel is the default.
+        // (2026-12-09, tenth audit #1.4: the question said "Guest House
+        // clears it away the next time you export or import", which was
+        // only true of an export of the same name to the same place.)
         if let activity = MachineArchiveController.shared.activity {
             let alert = NSAlert()
             alert.messageText = "Guest House is \(activity). Quit anyway?"
-            alert.informativeText = "Quitting stops it part way. The machine itself is untouched. The half-made copy is hidden, never mistaken for a whole one, and Guest House clears it away the next time you export or import."
+            alert.informativeText = "Quitting stops it part way. The machine itself is untouched. The half-made copy is hidden and never mistaken for a whole one. Guest House clears it away at the next export to the same place under the same name, the next backup of the same machine, or the next import."
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Quit and Stop")
@@ -1294,10 +1540,24 @@ enum QuitCoordinator {
         }
         // A macOS machine runs inside Guest House itself (2026-10-26): quitting
         // ends it at once, so ask.
+        // Quit Now for macOS with another machine or a USB device still to
+        // ask about (2026-12-09, tenth audit #1.17): macOS was turned off
+        // here, before that second question, so Cancel there left Guest
+        // House open with macOS already off. It is turned off where the
+        // second answer goes on to quit.
+        var macQuitNowChosen = false
         if MacGuestRunner.shared.runningID != nil {
             let alert = NSAlert()
-            alert.messageText = "macOS is still running. Quit Guest House?"
-            alert.informativeText = "Quitting turns the macOS machine off at once, like pulling the plug; unsaved work in it is lost. To shut it down properly first, choose Cancel, then Shut Down in its window."
+            // Its own words during a save (tenth audit #1.18): "still
+            // running… unsaved work in it is lost" said nothing of the save
+            // that Quit Now cuts short.
+            if MacGuestRunner.shared.isSaving {
+                alert.messageText = "macOS is being saved. Quit Guest House?"
+                alert.informativeText = "Quitting now stops the save part way and turns the macOS machine off at once, like pulling the plug; what is open in it may be lost. To keep it, choose Cancel, and quit when Guest House says macOS is saved."
+            } else {
+                alert.messageText = "macOS is still running. Quit Guest House?"
+                alert.informativeText = "Quitting turns the macOS machine off at once, like pulling the plug; unsaved work in it is lost. To shut it down properly first, choose Cancel, then Shut Down in its window."
+            }
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Quit Now")
@@ -1318,7 +1578,7 @@ enum QuitCoordinator {
             switch ask(alert) {
             case .alertSecondButtonReturn:
                 if !otherActive { return .terminateNow }
-                MacGuestRunner.shared.forceStop()
+                macQuitNowChosen = true
             case .alertThirdButtonReturn where saveable:
                 // Stopped while the question was up (2026-10-29, sixth
                 // audit): nothing is left to save. With no other machine Guest House
@@ -1357,10 +1617,12 @@ enum QuitCoordinator {
                     return .terminateCancel
                 }
             default:
-                stopCancelled("macOS keeps running. Shut it down in its window first.")
+                stopCancelled(MacGuestRunner.shared.isSaving ? "macOS is being saved." : "macOS keeps running. Shut it down in its window first.")
                 UpdateAnnouncer.relaunchingForUpdate = false; return .terminateCancel
             }
         }
+        // Read once: the tasks below run after this returns.
+        let turnMacOSOff = macQuitNowChosen
         let vmActive = vmIsActive
         let hasUSB = !USBRedirectController.shared.portByDevice.isEmpty
         guard vmActive || hasUSB else { return .terminateNow }
@@ -1426,6 +1688,10 @@ enum QuitCoordinator {
                     for session in active where session.canSave {
                         if !(await session.saveAndStop()) { allDone = false }
                     }
+                    // The quit goes on, so macOS goes off as chosen (tenth
+                    // audit #1.17); after a failed save Guest House stays
+                    // open, and so does macOS.
+                    if allDone, turnMacOSOff { MacGuestRunner.shared.forceStop() }
                     // Starting and shutting-down machines too (2026-10-28,
                     // fifth audit): left out, Guest House quit with their QEMU still
                     // running, headless, holding the disk. Read now, not
@@ -1473,6 +1739,8 @@ enum QuitCoordinator {
                 if let stop {
                     Announcer.shared.announce("The Mac's \(stop.word) is stopped while \(guest) \(several ? "shut" : "shuts") down. When Guest House has quit, choose \(stop.item) again.", tone: .info)
                 }
+                // The quit goes on (tenth audit #1.17).
+                if turnMacOSOff { MacGuestRunner.shared.forceStop() }
                 beginShutDownThenQuit(guest: guest)
                 // Deferred, not refused (2026-11-09, fourth audit #14): cleared
                 // here, the quit that follows the shutdown left the old helper
@@ -1491,6 +1759,8 @@ enum QuitCoordinator {
             }
         }
 
+        // The quit goes on (tenth audit #1.17).
+        if turnMacOSOff { MacGuestRunner.shared.forceStop() }
         Task { @MainActor in
             await releaseUSBDevices()
             if vmActive {

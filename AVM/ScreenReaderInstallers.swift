@@ -51,7 +51,7 @@ nonisolated enum ScreenReaderInstallerError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .download(let detail): return detail
-        case .checksum(let name): return "The \(name) installer didn't match its published checksum, so Guest House didn't use it."
+        case .checksum(let name): return "The \(name) installer didn't match the checksum its maker publishes, so it may be damaged, and Guest House didn't use it."
         }
     }
 }
@@ -268,7 +268,7 @@ nonisolated enum ScreenReaderInstallers {
                 continue
             }
             if let lastError, !Task.isCancelled {
-                await say("\(reader.displayName) couldn't be downloaded after \(downloadAttempts) tries, so it won't be installed this time. Reason: \(lastError.localizedDescription) Windows still has Narrator: in Windows, press Control Command Return to turn it on, then install \(reader.displayName) from its maker's website there.", true)
+                await say("\(reader.displayName) couldn't be downloaded after \(downloadAttempts) tries, so it won't be installed this time. Reason: \(lastError.localizedDescription) Windows still has Narrator: in Windows, press Control-Command-Return to turn it on, then install \(reader.displayName) from its maker's website there.", true)
             }
         }
         return got

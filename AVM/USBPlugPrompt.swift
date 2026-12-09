@@ -653,7 +653,7 @@ final class USBPlugPrompt {
             log("send gate closed: \(device); the VM stopped")
         case .notApproved:
             log("send gate closed: \(device) not sent; the USB helper wasn't approved within 5 minutes")
-            say("\(name) stayed on the Mac: Guest House's USB helper hasn't been allowed. Next: in System Settings, General, Login Items and Extensions, allow Guest House, then plug \(name) in again.", tone: .failure)
+            say("\(name) stayed on the Mac: Guest House's USB helper hasn't been allowed. Next: in System Settings, under General, then Login Items and Extensions, allow Guest House, then plug \(name) in again.", tone: .failure)
         case .saving:
             // Said (sixth audit): a machine taking a restore point keeps
             // running, and the device stayed on the Mac with no word.

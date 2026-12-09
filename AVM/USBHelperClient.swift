@@ -298,17 +298,21 @@ final class USBHelperClient: NSObject, ObservableObject {
             // what actually happened rather than trusting the throw.
             switch refreshStatus() {
             case .enabled:
-                announce("USB helper registered and enabled.", tone: .success)
+                announce("Guest House's USB helper is on.", tone: .success)
                 return true
             case .requiresApproval:
                 presentApprovalDialog()
                 return false
             case .notFound:
                 log("ensureRegistered: still notFound after register(); helper plist or binary missing from the bundle")
-                announce("The USB helper is missing from this copy of Guest House. Step: registering the helper. Next: reinstall Guest House.", tone: .failure)
+                // 2026-12-09, WCAG audit W4, W14: no "Step:" with an internal
+                // name in what is said here or below (the log has the step),
+                // and one way to say where to report a problem.
+                announce("The USB helper is missing from this copy of Guest House. Next: install Guest House again.", tone: .failure)
                 return false
             case .notRegistered, .unknown:
-                announce("The USB helper could not be registered with macOS. Step: registering the helper. Next: check the diagnostic log and report this.", tone: .failure)
+                log("ensureRegistered: register() left the helper notRegistered or unknown")
+                announce("macOS didn't accept Guest House's USB helper, so devices stay on the Mac. Next: choose Help, then Report a Problem.", tone: .failure)
                 return false
             }
         }
@@ -323,10 +327,10 @@ final class USBHelperClient: NSObject, ObservableObject {
             try service.unregister()
             log("unregister: done")
             refreshStatus()
-            announce("USB helper removed. Any redirected devices have been returned to the Mac.", tone: .info)
+            announce("USB helper removed. Any devices sent to a machine are back on the Mac.", tone: .info)
         } catch {
             log("unregister: threw: \(error)")
-            announce("The USB helper could not be removed. Step: unregistering the helper. Next: remove Guest House from Login Items in System Settings.", tone: .failure)
+            announce("The USB helper could not be removed. Next: in System Settings, under General, then Login Items and Extensions, turn Guest House off under Allow in the Background.", tone: .failure)
         }
     }
 
@@ -372,7 +376,7 @@ final class USBHelperClient: NSObject, ObservableObject {
         // Said when it can come up unheard (2026-11-05 audit): as a machine
         // starts, with the keyboard in it and VoiceOver off.
         if FocusLockManager.shared?.isLocked == true, !NSWorkspace.shared.isVoiceOverEnabled {
-            Announcer.shared.announce("\(alert.messageText). Return chooses Open Login Items; to hear the choices, turn VoiceOver on with Command F5." , tone: .info)
+            Announcer.shared.announce("\(alert.messageText). Return chooses Open Login Items; to hear the choices, turn VoiceOver on with Command-F5." , tone: .info)
         }
         if alert.runModal() == .alertFirstButtonReturn {
             log("approval dialog: Open Login Items")
@@ -916,7 +920,7 @@ final class USBHelperClient: NSObject, ObservableObject {
             // The approval dialog, or the line about a helper that isn't
             // starting, has said why (2026-10-29).
             if case .noAnswer = problem, isQuiet(device) == false {
-                announce("Could not reach the USB helper to attach \(device.displayName). Step: XPC call. Next: check Login Items, then the diagnostic log.", tone: .failure)
+                announce("\(device.displayName) wasn't sent: Guest House's USB helper didn't answer. Next: choose Restart USB Helper in the Virtual Machine menu, then try again.", tone: .failure)
             }
             return .failure(problem)
         }
@@ -957,7 +961,7 @@ final class USBHelperClient: NSObject, ObservableObject {
             } else if case .helper(let step, _) = error {
                 announceAttachFailure(device, step: step)
             } else {
-                announce("Could not reach the USB helper to attach \(device.displayName). Step: XPC call. Next: check Login Items, then the diagnostic log.", tone: .failure)
+                announce("\(device.displayName) wasn't sent: Guest House's USB helper didn't answer. Next: choose Restart USB Helper in the Virtual Machine menu, then try again.", tone: .failure)
             }
         }
         return result
@@ -990,7 +994,7 @@ final class USBHelperClient: NSObject, ObservableObject {
         case .failure(let error):
             log("detach: \(device.description): \(error)")
             if quiet == false {
-                announce("Could not release \(device.displayName). Reason: \(error). Next: unplug and replug the device if the Mac does not see it.", tone: .failure)
+                announce("\(device.displayName) couldn't be returned to the Mac: Guest House's USB helper didn't let go of it. Next: unplug the device and plug it in again if the Mac does not see it.", tone: .failure)
             }
         }
         disconnectIfIdle()
@@ -1013,7 +1017,8 @@ final class USBHelperClient: NSObject, ObservableObject {
             return
         }
         guard announcedAttachFailures.insert(device).inserted else { return }
-        announce("Could not attach \(device.displayName). Step: \(step). Next: check that no other app is using the device and try again.", tone: .failure)
+        log("attach failure spoken for \(device.description); the helper's step: \(step)")
+        announce("\(device.displayName) wasn't sent to the machine. Next: check that no other app is using the device, then try again.", tone: .failure)
     }
 
     // MARK: State events (1e)

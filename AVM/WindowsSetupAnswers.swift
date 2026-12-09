@@ -120,6 +120,13 @@ nonisolated struct WindowsSetupAnswers: Codable, Equatable, Sendable {
         if name.isEmpty || name.utf16.count > 20 {
             return "The Windows user name must be 1 to 20 characters."
         }
+        // As the display name (2026-12-09, tenth audit #3.15): a pasted
+        // control character went into the answer file, which then couldn't
+        // be read, and the build stopped with "This is a build problem, not
+        // something you did".
+        if name.rangeOfCharacter(from: .controlCharacters) != nil {
+            return "The Windows user name can't contain control characters. Type it again."
+        }
         if name.rangeOfCharacter(from: CharacterSet(charactersIn: "\"/\\[]:;|=,+*?<>@")) != nil {
             return "The Windows user name can't contain any of these: \" / \\ [ ] : ; | = , + * ? < > @"
         }
@@ -332,10 +339,33 @@ extension WindowsSetupAnswers {
         var from = data.startIndex
         while let open = data.range(of: start, in: from..<data.endIndex) {
             let limit = min(data.endIndex, open.lowerBound + 1_048_576)
-            guard let close = data.range(of: end, in: open.lowerBound..<limit) else { break }
+            // No end within reach: some other file's "<?xml". On to the
+            // next one (2026-12-09, tenth audit #3.12): this ended the whole
+            // look, and a copy of the answer file lying after it stayed.
+            guard let close = data.range(of: end, in: open.lowerBound..<limit) else {
+                from = open.upperBound
+                continue
+            }
             data.resetBytes(in: open.lowerBound..<close.upperBound)
             scrubbed += 1
             from = close.upperBound
+        }
+        // A tail with no head (2026-12-09, found by the backup's live test):
+        // an answer file written again, shorter, over the old one leaves
+        // the old one's end in the clusters the new one didn't need, the
+        // account's password among it, with no "<?xml" before it. The loop
+        // above never saw it, the export's and the backup's check did, and
+        // refused that machine every time with a next step that couldn't
+        // help. From its "</unattend>" back to where the text begins: a
+        // zero byte (the new file, cleared above, or empty space).
+        var after = data.startIndex
+        while let close = data.range(of: end, in: after..<data.endIndex) {
+            let floor = max(data.startIndex, close.lowerBound - 1_048_576)
+            var begin = close.lowerBound
+            while begin > floor, data[begin - 1] != 0 { begin -= 1 }
+            data.resetBytes(in: begin..<close.upperBound)
+            scrubbed += 1
+            after = close.upperBound
         }
         guard scrubbed > 0 else { return }
         do {

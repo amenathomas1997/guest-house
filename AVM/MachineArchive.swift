@@ -77,8 +77,6 @@ enum MachineArchive {
 
     // MARK: Export
 
-    /// Why this machine can't be exported now, in words to speak; nil when
-    /// it can. The caller has already refused a running machine.
     /// Whether the UNATTEND image still carries autounattend.xml, read with the
     /// bundled mdir (as VMManager.unattendListing does). True when it can't
     /// be read: refusing is the safe side.
@@ -112,6 +110,42 @@ enum MachineArchive {
         return UUID(uuidString: id)
     }
 
+    /// 2026-12-09, tenth audit #1.4: removes what backups of the machine
+    /// named `base` left in the backup folder when they were cut short, and
+    /// returns the names removed. Only Guest House's own hidden working
+    /// names (BackupSchedule.leftoverPartials): never a finished backup,
+    /// never anything a person named. And only what nothing has written to
+    /// for a quarter of an hour: another Mac backing up a machine of the
+    /// same name into the same shared folder has a partial just like it,
+    /// in use.
+    @discardableResult
+    nonisolated static func removeBackupLeftovers(in folder: URL, base: String, now: Date = Date()) -> [String] {
+        let fm = FileManager.default
+        let names = (try? fm.contentsOfDirectory(atPath: folder.path)) ?? []
+        var removed: [String] = []
+        for name in BackupSchedule.leftoverPartials(in: names, base: base, ext: packageExtension) {
+            let leftover = folder.appendingPathComponent(name, isDirectory: true)
+            guard lastWritten(leftover).map({ now.timeIntervalSince($0) >= 900 }) ?? false else { continue }
+            if (try? fm.removeItem(at: leftover)) != nil { removed.append(name) }
+        }
+        return removed
+    }
+
+    /// When a working folder, or anything directly in it, was last written;
+    /// nil when that can't be read.
+    nonisolated private static func lastWritten(_ folder: URL) -> Date? {
+        let fm = FileManager.default
+        guard var latest = (try? fm.attributesOfItem(atPath: folder.path))?[.modificationDate] as? Date else { return nil }
+        for name in (try? fm.contentsOfDirectory(atPath: folder.path)) ?? [] {
+            if let date = (try? fm.attributesOfItem(atPath: folder.appendingPathComponent(name).path))?[.modificationDate] as? Date, date > latest {
+                latest = date
+            }
+        }
+        return latest
+    }
+
+    /// Why this machine can't be exported now, in words to speak; nil when
+    /// it can. The caller has already refused a running machine.
     static func exportProblem(for configuration: VMConfiguration, vmDirectory dir: URL) -> String? {
         let fm = FileManager.default
         if configuration.storageIsMissing {
@@ -204,7 +238,9 @@ enum MachineArchive {
 
     /// What export copies, given the choice about a macOS machine's restore
     /// points (each is a full copy once it leaves the volume it was cloned on).
-    static func exportPlan(vmDirectory dir: URL, isMac: Bool, includeRestorePoints: Bool) throws -> MachineFileCopier.Plan {
+    /// 2026-12-09, tenth audit #1.19: nonisolated, so the hourly backup walks
+    /// the machine's folder off the main actor.
+    nonisolated static func exportPlan(vmDirectory dir: URL, isMac: Bool, includeRestorePoints: Bool) throws -> MachineFileCopier.Plan {
         try MachineFileCopier.plan(source: dir) { relative in
             if exportSkips(relative) { return true }
             if isMac, !includeRestorePoints, relative == "restore-points" || relative.hasPrefix("restore-points/") { return true }
@@ -474,6 +510,10 @@ enum MachineArchive {
         config.ramSizeGB = min(max(config.ramSizeGB, 1), max(4, Int(info.physicalMemory >> 30) / 2))
         config.cpuCount = min(max(config.cpuCount, 1), max(2, info.processorCount / 2))
         config.diskSizeGB = min(max(config.diskSizeGB, 1), 65_536)
+        // 2026-12-09, tenth audit #1.15: the second drive's size too. A
+        // hand-made package's huge number, multiplied into bytes when the
+        // drive is made ready, crashed Guest House at every Start.
+        config.secondDriveGB = config.secondDriveGB.map { min(max($0, 1), 65_536) }
         config.diskImagePath = folder.appendingPathComponent(diskFileName(for: original)).path
         // A name to say (sixth audit): no control characters, and not
         // without end.
@@ -497,6 +537,26 @@ enum MachineArchive {
             // Nor the sender's USB rule (fifth audit): "always" would send
             // a plugged-in drive to its software without a question.
             config.usbMode = nil
+            // 2026-12-09, tenth audit #1.14 and #2.2: nor what only this
+            // Mac's user should switch on. 3D graphics puts a much larger
+            // renderer in front of a guest someone else built; "use my
+            // saved screen reader setup" copied the user's own NVDA or Orca
+            // settings into it at its first sign-in; a backup schedule
+            // filled the user's backup folder with it; and no window, a
+            // template, the other Mac's sound output and its Command-Tab
+            // choices were the sender's. The machine's own ear, volume and
+            // smoothness stay: they name nothing of a Mac's. finishImport
+            // says what was changed.
+            config.gpu3D = nil
+            config.wantsSavedScreenReaderSetup = nil
+            config.backupEvery = nil
+            config.lastBackup = nil
+            config.noWindow = nil
+            config.isTemplate = nil
+            config.soundOutputUID = nil
+            config.soundOutputName = nil
+            config.inCommandTab = nil
+            config.windowsAppsInCommandTab = nil
         }
         // Remote Desktop too (2026-10-28, second review): the copy has no
         // keychain password, would claim the same port, and a package
@@ -716,7 +776,10 @@ nonisolated enum MachineFileCopier {
                 var cloned = stat()
                 guard lstat(to.path, &cloned) == 0, (cloned.st_mode & S_IFMT) == S_IFREG else {
                     unlink(to.path)
-                    throw MachineArchiveError("\(from.lastPathComponent) changed while it was being copied, so Guest House stopped. Next: try again.")
+                    // 2026-12-09, WCAG audit W9 (3.1.6): the file's name in
+                    // the log, not in what is said.
+                    AVMLog.write("Guest House: copy — \(from.lastPathComponent) changed while it was being copied")
+                    throw MachineArchiveError("One of the machine's files changed while it was being copied, so Guest House stopped. Next: try again.")
                 }
                 // The copy is the user's to write (seventh audit): a read-only
                 // package (a DVD, a share) gave a disk QEMU could only read.
@@ -740,7 +803,18 @@ nonisolated enum MachineFileCopier {
     /// written. The length is set at the end, so trailing holes stay holes.
     static func copyFile(_ source: URL, to destination: URL, permissions: Int, progress: (UInt64) -> Void) throws {
         func failure(_ step: String) -> MachineArchiveError {
-            MachineArchiveError("Couldn't \(step) \(source.lastPathComponent): \(String(cString: strerror(errno))).")
+            // 2026-12-09, WCAG audit W4 (3.3.1): the system's own words and the
+            // file's name go to the log; what is said gives the reason plainly.
+            let code = errno
+            AVMLog.write("Guest House: MachineFileCopier — couldn't \(step) \(source.lastPathComponent): \(String(cString: strerror(code))) (errno \(code))")
+            let why: String
+            switch code {
+            case ENOSPC: why = "the drive is full"
+            case EACCES, EPERM: why = "macOS didn't allow it"
+            case EIO: why = "the drive reported a fault"
+            default: why = "the drive wouldn't do it. Details are in the diagnostic log"
+            }
+            return MachineArchiveError("Couldn't \(step) one of the machine's files: \(why).")
         }
         // O_NOFOLLOW and a regular file only (2026-11-09, fourth audit #22): on
         // a drive someone else controls, a file swapped for a link since the
@@ -751,7 +825,8 @@ nonisolated enum MachineFileCopier {
         var info = stat()
         guard fstat(input, &info) == 0 else { throw failure("read") }
         guard (info.st_mode & S_IFMT) == S_IFREG else {
-            throw MachineArchiveError("\(source.lastPathComponent) isn't an ordinary file any more, so Guest House stopped copying.")
+            AVMLog.write("Guest House: copy — \(source.lastPathComponent) isn't an ordinary file any more")
+            throw MachineArchiveError("One of the machine's files isn't an ordinary file any more, so Guest House stopped copying. Next: try again. If it happens again, choose Help, then Report a Problem.")
         }
         let output = open(destination.path, O_WRONLY | O_CREAT | O_EXCL, mode_t(0o600))
         guard output >= 0 else { throw failure("write") }

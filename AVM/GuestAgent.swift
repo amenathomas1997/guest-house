@@ -64,11 +64,22 @@ nonisolated enum GuestAgent {
     /// task that was a cooperative-pool thread, so two Windows machines
     /// restarting took most of the pool from Read Screen and the rest.
     static func call(_ commands: [String], socketPath: String, timeout: TimeInterval = 4, replies: Bool = true) async throws -> [String] {
+        try await call(socketPath: socketPath, timeout: timeout, replies: replies, making: { commands })
+    }
+
+    /// `call` with the commands made only when they are about to be sent
+    /// (2026-12-09, tenth audit #1.7): after this call's turn has come, a
+    /// refused connection has been retried and the agent has answered the
+    /// sync. guest-set-time carried the Mac's time from before all that,
+    /// up to 25 seconds old, so a Windows slow to answer after a wake had
+    /// its clock set that much behind.
+    static func call(socketPath: String, timeout: TimeInterval = 4, replies: Bool = true,
+                     making commands: @escaping @Sendable () -> [String]) async throws -> [String] {
         let queue = queue(for: socketPath)
         return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<[String], Error>) in
             queue.async {
                 do {
-                    let lines = try GuestAgent.run(commands, socketPath: socketPath, timeout: timeout, replies: replies)
+                    let lines = try GuestAgent.run(socketPath: socketPath, timeout: timeout, replies: replies, making: commands)
                     continuation.resume(returning: lines)
                 } catch {
                     continuation.resume(throwing: error)
@@ -81,6 +92,12 @@ nonisolated enum GuestAgent {
     /// `replies` false: the commands are sent after the sync and no answer
     /// is read (guest-shutdown answers with nothing, 2026-10-28).
     static func run(_ commands: [String], socketPath: String, timeout: TimeInterval = 4, replies: Bool = true) throws -> [String] {
+        try run(socketPath: socketPath, timeout: timeout, replies: replies, making: { commands })
+    }
+
+    /// `run` with the commands made just before they are sent (tenth audit #1.7).
+    static func run(socketPath: String, timeout: TimeInterval = 4, replies: Bool = true,
+                    making commands: () -> [String]) throws -> [String] {
         let lock = lock(for: socketPath)
         lock.lock(); defer { lock.unlock() }
         let deadline = Date().addingTimeInterval(15)
@@ -93,7 +110,7 @@ nonisolated enum GuestAgent {
         }
     }
 
-    private static func once(_ commands: [String], socketPath: String, timeout: TimeInterval, replies wantReplies: Bool = true) throws -> [String] {
+    private static func once(_ makeCommands: () -> [String], socketPath: String, timeout: TimeInterval, replies wantReplies: Bool = true) throws -> [String] {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw AgentError("no socket") }
         defer { close(fd) }
@@ -198,7 +215,8 @@ nonisolated enum GuestAgent {
         if wasTorn { setChannel(socketPath, torn: false) }
 
         var replies: [String] = []
-        for command in commands {
+        // Made now, with the sync answered (tenth audit #1.7).
+        for command in makeCommands() {
             try send(command)
             if wantReplies { replies.append(try readLine()) }
         }

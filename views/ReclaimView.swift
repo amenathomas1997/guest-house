@@ -53,7 +53,7 @@ struct ReclaimView: View {
         VStack(alignment: .leading, spacing: 16) {
 
             Text("Reclaim Disk Space")
-                .font(.title2)
+                .font(TextSize.font(.title2))
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityHeading(.h1)
 
@@ -62,10 +62,10 @@ struct ReclaimView: View {
                 // was trashed while the sheet was open (the menu action
                 // handles the nothing-found case without opening it).
                 Text("No leftover files found. Nothing to reclaim.")
-                    .font(.body)
+                    .font(TextSize.font(.body))
             } else {
                 Text("These folders were left behind by earlier versions of Guest House and do not belong to any virtual machine in your list. Check the ones you want to move to the Trash.")
-                    .font(.body)
+                    .font(TextSize.font(.body))
                     .fixedSize(horizontal: false, vertical: true)
 
                 ForEach(orphans) { orphan in
@@ -77,7 +77,7 @@ struct ReclaimView: View {
                 }
 
                 Text(selectionSummary)
-                    .font(.body)
+                    .font(TextSize.font(.body))
                     .accessibilityLabel(selectionSummary)
             }
 

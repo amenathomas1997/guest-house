@@ -122,7 +122,15 @@ struct ContentView: View {
                 }
                 .padding(32)
             }
-            .frame(minWidth: 760, minHeight: 560)
+            // 2026-12-09, WCAG audit F10 (1.4.10): 480 wide at the least, not
+            // 760, so the list fits a display set to larger text. The buttons
+            // wrap (FlowLayout) and the table's words wrap in its cells.
+            // 2026-12-09, review of the WCAG fixes: kept at 480, and every
+            // column of the table now fits at it (FittingScrollView.tile
+            // takes what the narrow columns can't give up from the wide
+            // ones); by their shares alone the last column, Drive, ran
+            // some 33 points off the edge at this width.
+            .frame(minWidth: 480, minHeight: 560)
         }
         // Inject the environment objects HERE, on the outermost Group, so they
         // flow to EVERY descendant (DashboardContent, the machine rows, and
@@ -155,8 +163,12 @@ struct ContentView: View {
             if let id = note.object as? UUID {
                 guard let config = vmStore.configurations.first(where: { $0.id == id }) else {
                     AVMLog.write("Guest House: Start-from-menu — requested machine \(id) is no longer configured; announcing.")
+                    // 2026-12-09, WCAG audit, words 4, 6 and 13 (3.3.3, 3.2.4,
+                    // 1.3.3): in this file a failure says what to do next, the
+                    // main window is "the Virtual Machines list" everywhere,
+                    // and no instruction goes by where a button is.
                     Announcer.shared.announce(
-                        "That virtual machine is no longer in your list. Nothing was started.",
+                        "That virtual machine is no longer in your list. Nothing was started. Next: choose a machine in the Virtual Machines list.",
                         tone: .failure
                     )
                     return
@@ -171,7 +183,7 @@ struct ContentView: View {
                 NSSound.beep()
                 errorMessage = configs.isEmpty
                     ? "No virtual machine is set up yet. Use the Setup Wizard first."
-                    : "More than one virtual machine is configured. Choose the one you want from Start in the Virtual Machine menu, or use the Start button next to it."
+                    : "More than one virtual machine is set up. Choose the one you want from Start in the Virtual Machine menu, or choose it in the Virtual Machines list and use its Start button."
                 // Said as well (2026-10-28, fourth audit): with VoiceOver off,
                 // or focus elsewhere, the beep was all there was.
                 if let message = errorMessage { Announcer.shared.announce(message, tone: .info) }
@@ -190,7 +202,7 @@ struct ContentView: View {
             // The list wasn't readable at launch (2026-10-28, fifth audit):
             // Guest House didn't look, so it mustn't say it found nothing.
             if vmStore.reclaimIsOff {
-                Announcer.shared.announce("Guest House couldn't read your list of virtual machines when it opened, so Reclaim Disk Space is off until that's fixed. Next: report the problem from the Help menu.", tone: .failure)
+                Announcer.shared.announce("Guest House couldn't read your list of virtual machines when it opened, so Reclaim Disk Space is off until that's fixed. Next: choose Help, then Report a Problem.", tone: .failure)
                 return
             }
             let orphans = vmStore.findOrphans()
@@ -205,7 +217,7 @@ struct ContentView: View {
             // Not behind another sheet (audit of 2026-11-10 #38): its own
             // waited there, unsaid, until the first was closed.
             if MainWindowCloseGuard.hasOpenSheet {
-                Announcer.shared.announce("Guest House found leftover files, but a window is open in Guest House's list. Close it, then choose Reclaim Disk Space again.", tone: .info)
+                Announcer.shared.announce("Guest House found leftover files, but a window is open in the Virtual Machines list. Close it, then choose Reclaim Disk Space again.", tone: .info)
                 return
             }
             AVMLog.write("Guest House: Reclaim-from-menu — scan found \(orphans.count) orphan(s); opening sheet.")
@@ -214,10 +226,12 @@ struct ContentView: View {
         .sheet(isPresented: $showingSetup) {
             SetupView()
                 .environmentObject(vmStore)
+                .textSizeRoot()
         }
         .sheet(isPresented: $showingMacSetup) {
             MacSetupView()
                 .environmentObject(vmStore)
+                .textSizeRoot()
         }
         .onReceive(NotificationCenter.default.publisher(for: .avmShowMacSetup)) { _ in
             showingMacSetup = true
@@ -229,17 +243,20 @@ struct ContentView: View {
             if config.guestOS == .macOS {
                 MacSettingsView(configuration: config, isRunning: MacGuestRunner.shared.runningID == config.id)
                     .environmentObject(vmStore)
+                    .textSizeRoot()
             } else {
                 SettingsView(
                     configuration: config,
                     isRunning: machines.session(for: config.id) != nil
                 )
                 .environmentObject(vmStore)
+                .textSizeRoot()
             }
         }
         .sheet(isPresented: $showingReclaim) {
             ReclaimView()
                 .environmentObject(vmStore)
+                .textSizeRoot()
         }
         // USB picker (2026-09-12, increment 2a). Attach: the VM must be
         // running (the helper needs a listening QEMU port), the Mac must
@@ -278,10 +295,12 @@ struct ContentView: View {
         }
         .sheet(item: $devicesWindow) { request in
             MachineDevicesView(machine: request.machine)
+                .textSizeRoot()
         }
         .modifier(InstallAppsCommand())
         .sheet(item: $usbPicker) { request in
             USBDevicePickerView(mode: request.mode, devices: request.devices, machine: request.machine)
+                .textSizeRoot()
         }
         .onReceive(NotificationCenter.default.publisher(for: .avmBluetoothDevices)) { _ in
             // Paused too (2026-10-28, fifth audit): Return to Mac is in
@@ -295,6 +314,7 @@ struct ContentView: View {
         }
         .sheet(item: $bluetoothWindow) { request in
             BluetoothDevicesView(machine: request.machine)
+                .textSizeRoot()
         }
         // The machine chosen to start when Guest House opens (2026-10-28), once.
         .onAppear {
@@ -318,7 +338,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .avmExportVMFromMenu)) { note in
             guard let id = note.object as? UUID,
                   let config = vmStore.configurations.first(where: { $0.id == id }) else {
-                Announcer.shared.announce("That virtual machine is no longer in your list. Nothing was exported.", tone: .failure)
+                Announcer.shared.announce("That virtual machine is no longer in your list. Nothing was exported. Next: choose a machine in the Virtual Machines list.", tone: .failure)
                 return
             }
             let running = machines.session(for: id) != nil || MacGuestRunner.shared.runningID == id
@@ -330,7 +350,7 @@ struct ContentView: View {
         .onReceive(NotificationCenter.default.publisher(for: .avmExportForUTMFromMenu)) { note in
             guard let id = note.object as? UUID,
                   let config = vmStore.configurations.first(where: { $0.id == id }) else {
-                Announcer.shared.announce("That virtual machine is no longer in your list. Nothing was exported.", tone: .failure)
+                Announcer.shared.announce("That virtual machine is no longer in your list. Nothing was exported. Next: choose a machine in the Virtual Machines list.", tone: .failure)
                 return
             }
             let running = machines.session(for: id) != nil || MacGuestRunner.shared.runningID == id
@@ -431,22 +451,37 @@ private struct DashboardContent: View {
     @State private var selectedID: VMConfiguration.ID?
     /// Counts running machines' changes, so the table redraws for them.
     @State private var sessionChanges = 0
+    // What Guest House last said is shown under Status by LastMessageLine,
+    // a view of its own that watches the Announcer (2026-12-09, review of
+    // the WCAG fixes): watched here, every announcement worked out this
+    // whole list again, each machine's row and its look at the disk.
+    /// How tall the table is with every row showing (2026-12-09, WCAG audit
+    /// F10): its rows grow with their words, so the table says.
+    @State private var tableHeight: CGFloat = 0
+    /// Guest House's own text size (TextSize.swift); the table follows it.
+    @AppStorage(TextSize.key) private var textPercent = 100
 
     var body: some View {
         VStack(spacing: 24) {
 
             Text("Guest House")
-                .font(.largeTitle)
+                .font(TextSize.font(.largeTitle))
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityHeading(.h1)
 
             // Saved Virtual Machines (first in the reading/heading order).
             // The section label is visible text only — NOT a heading (see
             // header comment).
+            // 2026-12-09, WCAG audit F12 (1.3.1, 2.4.10): looked at again, and
+            // left as it is. The table just below is named "Virtual machines"
+            // for VoiceOver, so the section has its name there, and every
+            // machine's name in it is a heading. As a heading too, these
+            // words would be one more stop before the first machine at every
+            // VO-Command-H, which is what the note above decided against.
             if !vmStore.configurations.isEmpty {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("Your Virtual Machines")
-                        .font(.headline)
+                        .font(TextSize.font(.headline))
 
                     machineTable
 
@@ -456,14 +491,27 @@ private struct DashboardContent: View {
                             // Not the name again (2026-10-30): the table's
                             // names are the machines' headings now.
                             Text(config.name)
-                                .font(.body)
+                                .font(TextSize.font(.body))
                                 .accessibilityLabel("Controls for \(config.name)")
                                 .accessibilityAddTraits(.isHeader)
                                 .accessibilityHeading(.h3)
-                            Text(specLine(config))
-                                .font(.caption)
-                                .foregroundStyle(storageWatch.isMissing(config) ? Color.red : Color.secondary)
-                                .accessibilityLabel(spokenSpecs(config))
+                            // 2026-12-09, WCAG audit F1 and F2 (1.4.3, 1.4.6):
+                            // callout size in the text's own colour, not small
+                            // and grey (3.8 to 1) or red (3 to 1). A drive that
+                            // isn't connected is in the line's words, as it
+                            // was; a warning sign marks it for the eye, and
+                            // the colour is on the sign alone.
+                            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                                if storageWatch.isMissing(config) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.red)
+                                        .accessibilityHidden(true)
+                                }
+                                Text(specLine(config))
+                                    .font(TextSize.font(.callout))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .accessibilityLabel(spokenSpecs(config))
+                            }
                             FlowLayout(spacing: 8, lineSpacing: 6) {
                                 machineControls(config)
                             }
@@ -479,17 +527,34 @@ private struct DashboardContent: View {
             // Status (after the VM list in the reading/heading order)
             VStack(spacing: 8) {
                 Text("Status")
-                    .font(.headline)
+                    .font(TextSize.font(.headline))
                     .accessibilityAddTraits(.isHeader)
                     .accessibilityHeading(.h3)
                 Text(statusMessage)
-                    .font(.title2)
+                    .font(TextSize.font(.title2))
                     .accessibilityLabel("Virtual machine status: \(statusMessage)")
                 if let error = errorMessage ?? machines.lastError {
-                    Text(error)
-                        .foregroundStyle(.red)
-                        .accessibilityLabel("Error: \(error)")
+                    // 2026-12-09, WCAG audit F2 (1.4.3, 1.4.6): the words in
+                    // the text's own colour, with "Error:" shown as VoiceOver
+                    // already heard it, and the red on a sign beside them.
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .accessibilityHidden(true)
+                        Text("Error: \(error)")
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityLabel("Error: \(error)")
+                    }
                 }
+                // 2026-12-09, WCAG audit F7 (4.1.3, 3.3.1): what Guest House
+                // last said, shown. Results such as "deleted", "is paused" and
+                // every failure in this window were spoken and nowhere to be
+                // read. Plain text: nothing here speaks it again or moves
+                // VoiceOver; Recent Messages in the Help menu has the earlier
+                // ones, and all of a long one.
+                // In a view of its own (2026-12-09, review of the WCAG
+                // fixes), so a new message redraws that line and no more.
+                LastMessageLine()
             }
             .padding()
 
@@ -514,7 +579,7 @@ private struct DashboardContent: View {
                 Button("Guest House Settings…") {
                     AppPreferences.open()
                 }
-                .accessibilityHint("Updates, opening Guest House at login, running in the background, the Caps Lock key and the USB helper. Command-Comma.")
+                .accessibilityHint("Updates, opening Guest House at login, running in the background, the Caps Lock key and the USB helper. Command Comma.")
 
                 Button("Restart USB Helper") {
                     Task { await USBRedirectController.shared.restartHelper() }
@@ -534,7 +599,7 @@ private struct DashboardContent: View {
                     Button("Settings for \(vmStore.configurations.first { $0.id == current.configuration.id }?.name ?? current.configuration.name)") {
                         settingsTarget = current.configuration
                     }
-                    .accessibilityHint("Opens this virtual machine's settings. Command-Option-Comma.")
+                    .accessibilityHint("Opens this virtual machine's settings. Command Option Comma.")
                     // Command-Option-Comma (2026-10-30): Command-Comma is
                     // Guest House's own Settings now, as in every Mac app.
                     .keyboardShortcut(",", modifiers: [.command, .option])
@@ -547,11 +612,14 @@ private struct DashboardContent: View {
             // is always a deliberate action (Enter Windows, or Cmd-Shift-E).
             // The previous caption called this a "toggle", which the hotkey
             // never was.
+            // 2026-12-09, WCAG audit F1: callout size, the text's own colour.
             Text("Press Control Command Escape at any time to return to the Mac. Use Enter \(guest) to go back into \(guest).")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(TextSize.font(.callout))
                 .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        // 2026-12-09, WCAG audit H4 (2.1.1): Pause, Resume, Save and Force
+        // Stop from the Virtual Machine menu; they were buttons only.
     }
 
     // MARK: - The table of machines (2026-10-30)
@@ -565,11 +633,15 @@ private struct DashboardContent: View {
     private var machineTable: some View {
         _ = sessionChanges   // redrawn as running machines change
         let rows = vmStore.configurations.map(tableRow)
-        return MachineTableView(rows: rows, selection: $selectedID,
+        return MachineTableView(rows: rows, selection: $selectedID, textPercent: textPercent,
                                 primaryAction: { id in configuration(id).map(primaryAction) },
-                                menuItems: { id in configuration(id).map(tableMenu) ?? [] })
+                                menuItems: { id in configuration(id).map(tableMenu) ?? [] },
+                                heightChanged: { tableHeight = $0 })
             // Tall enough for every row, up to ten; more scroll in the table.
-            .frame(height: CGFloat(min(max(rows.count, 1), 10)) * MachineTableView.rowHeight + 32)
+            // 2026-12-09, WCAG audit F10 and F18: the table says how tall
+            // that is, now that a row is as tall as its wrapped words and
+            // 44 points at the least; until it has, 44 points a row.
+            .frame(height: max(tableHeight, CGFloat(min(max(rows.count, 1), 10)) * MachineTableView.rowHeight + 32))
             // A running machine's state redraws the table (its row's Status),
             // as the rows below observe theirs. Its state only (2026-10-30
             // cleanup): every change to a session, its console text
@@ -595,6 +667,11 @@ private struct DashboardContent: View {
             status = stoppedStatus(config)
         }
         let drive = storageNote(config) ?? "This Mac"
+        // 2026-12-09, WCAG audit F2 (1.4.3, 1.4.6): a drive that isn't
+        // connected was marked by red text alone, at 3 to 1. Its cell now
+        // starts with a warning sign, in the text's own colour; VoiceOver
+        // is given the words without the sign.
+        let driveMissing = storageWatch.isMissing(config)
         // How full (2026-11-03, the user's request). A macOS machine has no agent to ask.
         let disk = DiskWatch.tableCell(drives: config.guestOS == .macOS ? [] : diskUsage.drives(of: config),
                                        sizeGB: config.diskSizeGB, secondDriveGB: config.secondDriveGB,
@@ -606,9 +683,10 @@ private struct DashboardContent: View {
             // "gigabytes" said (2026-10-30, TableLabelCell), as VoiceOver
             // reads "GB" unreliably.
             cells: [config.name, status, config.guestOS.displayName, "\(config.cpuCount)",
-                    "\(config.ramSizeGB) GB", disk.shown, drive],
-            spoken: [4: "\(config.ramSizeGB) gigabytes", 5: disk.spoken],
-            warning: storageWatch.isMissing(config))
+                    "\(config.ramSizeGB) GB", disk.shown, driveMissing ? "\u{26A0}\u{FE0E} \(drive)" : drive],
+            spoken: driveMissing ? [4: "\(config.ramSizeGB) gigabytes", 5: disk.spoken, 6: drive]
+                : [4: "\(config.ramSizeGB) gigabytes", 5: disk.spoken],
+            warning: driveMissing)
     }
 
     private var selectedConfiguration: VMConfiguration? {
@@ -709,7 +787,7 @@ private struct DashboardContent: View {
             // Saved (2026-10-27): its Start carries on.
             if StorageWatch.shared.looksSaved(config) {
                 Text("Saved: Start carries on where you left it")
-                    .font(.caption)
+                    .font(TextSize.font(.callout))
                     .accessibilityLabel("\(config.name): Saved. Start carries on where you left it")
             }
             if config.isATemplate {
@@ -814,9 +892,19 @@ private struct DashboardContent: View {
            session.vmState != .stopped {
             AVMLog.write("Guest House: Delete refused for '\(config.name)' — VM is not stopped.")
             Announcer.shared.announce(
-                "Cannot delete \(config.name) while it is running. Stop the virtual machine first.",
+                "Cannot delete \(config.name) while it is running. Next: shut it down first.",
                 tone: .failure
             )
+            return
+        }
+
+        // 2026-12-09, tenth audit #1.5: nor in the middle of a restore, a
+        // reinstall's preparation, a disk repair, a restore point being
+        // saved or deleted, or the disk being made larger. Delete looked at
+        // none of these, and the folder could go to the Trash under the work.
+        if let busy = MachineArchive.diskWorkProblem(for: config) {
+            AVMLog.write("Guest House: Delete refused for '\(config.name)' — Guest House is working on its disk.")
+            Announcer.shared.announce("\(config.name) was not deleted. \(busy)", tone: .failure)
             return
         }
 
@@ -860,7 +948,15 @@ private struct DashboardContent: View {
             // Started under the question (2026-10-29, sixth audit): avmctl can
             // start it while the alert is open.
             if machines.session(for: config.id).map({ $0.vmState != .stopped }) ?? false || macGuest.runningID == config.id {
-                Announcer.shared.announce("\(config.name) started while you were asked, so it was not deleted. Shut it down first.", tone: .failure)
+                Announcer.shared.announce("\(config.name) started while you were asked, so it was not deleted. Next: shut it down first.", tone: .failure)
+                return
+            }
+            // 2026-12-09, tenth audit #1.5: or work on its disk, or a copy of
+            // it, begun under the question.
+            if MachineArchiveController.shared.refusesWhileBusy(config) { return }
+            if let busy = MachineArchive.diskWorkProblem(for: config) {
+                AVMLog.write("Guest House: Delete refused for '\(config.name)' — work on its disk began during the question.")
+                Announcer.shared.announce("\(config.name) was not deleted. \(busy)", tone: .failure)
                 return
             }
             AVMLog.write("Guest House: Delete confirmed for '\(config.name)'.")
@@ -897,21 +993,34 @@ private struct DashboardContent: View {
                     Announcer.shared.announce("\(config.name) was not deleted. Reason: it started while you were asked. Next: shut it down, then delete it again.", tone: .failure)
                     return
                 }
+                // As above (2026-12-09, tenth audit #1.5).
+                if MachineArchiveController.shared.refusesWhileBusy(config) { return }
+                if let busy = MachineArchive.diskWorkProblem(for: config) {
+                    AVMLog.write("Guest House: Delete refused for '\(config.name)' — work on its disk began during the permanent-delete question.")
+                    Announcer.shared.announce("\(config.name) was not deleted. \(busy)", tone: .failure)
+                    return
+                }
                 do {
                     let freed = try vmStore.deleteMovingFilesToTrash(config, permanently: true)
                     Announcer.shared.announce("\(config.name) deleted permanently. \(spokenSize(freed)) freed.", tone: .success)
                 } catch {
-                    Announcer.shared.announce("Deleting \(config.name) failed. The machine was not deleted. \(error.localizedDescription)", tone: .failure)
+                    Announcer.shared.announce("Deleting \(config.name) failed. The machine was not deleted. \(Self.sentence(error)) Next: quit apps that may be using its files, then delete it again.", tone: .failure)
                 }
             } catch {
                 Announcer.shared.announce(
-                    "Deleting \(config.name) failed. The machine was not deleted and its files are untouched. \(error.localizedDescription)",
+                    "Deleting \(config.name) failed. The machine was not deleted and its files are untouched. \(Self.sentence(error)) Next: quit apps that may be using its files, then delete it again.",
                     tone: .failure
                 )
             }
         } else {
             AVMLog.write("Guest House: Delete cancelled for '\(config.name)'.")
         }
+    }
+
+    /// An error's own words as a whole sentence, so "Next:" can follow it.
+    private static func sentence(_ error: Error) -> String {
+        let words = error.localizedDescription
+        return words.hasSuffix(".") || words.hasSuffix("!") || words.hasSuffix("?") ? words : words + "."
     }
 
     /// Spoken-friendly byte size with spelled-out units — VoiceOver reads
@@ -951,11 +1060,15 @@ private struct DashboardContent: View {
     @ViewBuilder
     private func macRowControls(_ config: VMConfiguration) -> some View {
         Text(macStatus(config))
-            .font(.caption)
+            .font(TextSize.font(.callout))
             .accessibilityLabel("\(config.name): \(macStatus(config))")
         if macGuest.runningID == config.id {
+            // 2026-12-09, WCAG audit F6 (2.5.3): in this file a control's
+            // name for VoiceOver starts with the words shown on it, and the
+            // machine's name follows, so "Click Enter macOS" in Voice
+            // Control finds it.
             Button("Enter macOS") { macGuest.enter() }
-                .accessibilityLabel("Enter \(config.name)")
+                .accessibilityLabel("Enter macOS, \(config.name)")
                 .accessibilityHint("Brings its window forward and gives it the keyboard")
             Button("Shut Down") { macGuest.shutDown() }
                 .accessibilityLabel("Shut down \(config.name)")
@@ -998,12 +1111,12 @@ private struct DashboardContent: View {
     @ViewBuilder
     private func templateButton(_ config: VMConfiguration) -> some View {
         Text("Template")
-            .font(.caption)
+            .font(TextSize.font(.callout))
             .accessibilityLabel("\(config.name) is a template")
         Button("New Machine from Template…") {
             MachineArchiveController.shared.duplicate(config, isRunning: false, into: vmStore)
         }
-        .accessibilityLabel("New machine from \(config.name)")
+        .accessibilityLabel("New Machine from Template, \(config.name)")
         .accessibilityHint("Makes a new machine just like this template, which stays as it is. Asks for its name. To change the template itself, turn off Use as a Template in its Settings.")
     }
 
@@ -1015,7 +1128,7 @@ private struct DashboardContent: View {
             set: { BackgroundMode.shared.setAutoStart(config, $0) }))
         .lineLimit(1)
         .fixedSize()
-        .accessibilityLabel("Start \(config.name) when Guest House opens")
+        .accessibilityLabel("Start When Guest House Opens, \(config.name)")
         .accessibilityHint("One machine at most. With Open Guest House When You Log In, in Guest House Settings, it starts when you log in.")
     }
 
@@ -1094,16 +1207,19 @@ private struct QEMUMachineRow: View {
 
     var body: some View {
         Text(status)
-            .font(.caption)
+            .font(TextSize.font(.callout))
             .accessibilityLabel("\(name): \(status)")
         if session.vmState == .running || session.vmState == .paused {
             Button("Enter") { MachineSessions.shared.enter(session.configuration.id) }
                 .accessibilityLabel("Enter \(name)")
-                .accessibilityHint("Brings its window forward and gives it the keyboard. Control-Command-Escape returns to your Mac.")
+                // 2026-12-09, WCAG audit, words 6 and 9: in this file a key's
+                // name is spoken with spaces, the one form the words audit
+                // asks for in speech; some were hyphenated.
+                .accessibilityHint("Brings its window forward and gives it the keyboard. Control Command Escape returns to your Mac.")
         }
         if session.vmState == .running {
             Button("Send File…") { chooseFileToSend(session) }
-                .accessibilityLabel("Send a file to \(name)")
+                .accessibilityLabel("Send File to \(name)")
                 .accessibilityHint("Copies a file from your Mac into Downloads in \(name)")
             // On the row too (2026-10-27): a device that stayed on the Mac
             // can be sent without unplugging it.
@@ -1111,7 +1227,7 @@ private struct QEMUMachineRow: View {
                 MachineSessions.shared.makeCurrent(session.configuration.id)
                 NotificationCenter.default.post(name: .avmAttachUSBFromMenu, object: nil)
             }
-            .accessibilityLabel("Attach a USB device to \(name)")
+            .accessibilityLabel("Attach USB Device to \(name)")
             .accessibilityHint("Lists the USB devices plugged into your Mac and sends the one you choose. Command Shift U.")
             Button("Bluetooth Devices…") {
                 MachineSessions.shared.makeCurrent(session.configuration.id)
@@ -1123,39 +1239,22 @@ private struct QEMUMachineRow: View {
                 MachineSessions.shared.makeCurrent(session.configuration.id)
                 NotificationCenter.default.post(name: .avmMachineDevices, object: nil)
             }
-            .accessibilityLabel("Return devices in \(name) to the Mac")
+            .accessibilityLabel("Return Devices to Mac from \(name)")
             .accessibilityHint("Lists the USB and Bluetooth devices in \(name), each with a button to give it back. Command Shift M.")
         }
         // Not during a save (sixth audit): pausing in the middle of one.
         if session.vmState == .running, !session.isSaving {
-            Button("Pause") {
-                Task {
-                    // Said either way (2026-10-28, fourth audit): the button
-                    // went away and nothing was said.
-                    do {
-                        try await session.pause()
-                        Announcer.shared.announce("\(name) is paused.", tone: .info)
-                    } catch {
-                        errorMessage = error.localizedDescription
-                        Announcer.shared.announce("\(name) couldn't be paused. Reason: \(error.localizedDescription)", tone: .failure)
-                    }
-                }
-            }
-            .accessibilityLabel("Pause \(name)")
+            Button("Pause") { Self.pause(session, name: name) { errorMessage = $0 } }
+                .accessibilityLabel("Pause \(name)")
         }
         if session.vmState == .paused {
-            Button("Resume") {
-                Task {
-                    do {
-                        try await session.resume()
-                        Announcer.shared.announce("\(name) is running again.", tone: .success)
-                    } catch {
-                        errorMessage = error.localizedDescription
-                        Announcer.shared.announce("\(name) couldn't be resumed. Reason: \(error.localizedDescription)", tone: .failure)
-                    }
-                }
+            // 2026-12-09, tenth audit #1.13: not during a save, as Pause above.
+            // Resume was offered while a paused machine was being saved, and
+            // "is running again" was then followed by "is saved".
+            if !session.isSaving {
+                Button("Resume") { Self.resume(session, name: name) { errorMessage = $0 } }
+                    .accessibilityLabel("Resume \(name)")
             }
-            .accessibilityLabel("Resume \(name)")
             // A paused machine's devices too (sixth audit): its window
             // opens for them, but the row had no way to it.
             Button("Bluetooth Devices…") {
@@ -1168,7 +1267,7 @@ private struct QEMUMachineRow: View {
                 MachineSessions.shared.makeCurrent(session.configuration.id)
                 NotificationCenter.default.post(name: .avmMachineDevices, object: nil)
             }
-            .accessibilityLabel("Return devices in \(name) to the Mac")
+            .accessibilityLabel("Return Devices to Mac from \(name)")
             .accessibilityHint("Lists the USB and Bluetooth devices in \(name), each with a button to give it back. Command Shift M.")
         }
         if session.vmState == .running || session.vmState == .paused {
@@ -1180,7 +1279,9 @@ private struct QEMUMachineRow: View {
             Button("Save") { Task { await session.saveAndStop() } }
                 .accessibilityLabel("Save \(name)")
                 .accessibilityHint("Keeps it as it is, open apps and all, and stops it. The next Start carries on from there in seconds.")
-            Button("Save Restore Point…") { askRestorePointName(session) }
+            // 2026-12-09, WCAG audit, words 6 (3.2.4): "Save a Restore
+            // Point…", as in Settings; it was "Save Restore Point…" here.
+            Button("Save a Restore Point…") { askRestorePointName(session) }
                 .accessibilityLabel("Save a restore point for \(name)")
                 .accessibilityHint("Saves it as it is now, open apps and all, as a restore point you can go back to from Settings. It keeps running.")
         }
@@ -1196,32 +1297,7 @@ private struct QEMUMachineRow: View {
         // And while starting (2026-10-28, fourth audit): a slow first start,
         // building the install media, had no button and no menu item.
         if session.vmState == .running || session.vmState == .paused || session.vmState == .stopping || session.vmState == .starting {
-            Button("Force Stop") {
-                let wasStarting = session.vmState == .starting
-                if confirmForceStop(guest: name) {
-                    // Finished starting under the question (2026-10-28, fifth
-                    // audit): its window came up and took the keyboard while
-                    // the alert was read, and a Force Stop now would kill the
-                    // machine the user was just put into.
-                    if wasStarting, session.vmState == .running {
-                        Announcer.shared.announce("\(name) finished starting while you were asked. It's running; use Force Stop again if you still want to turn it off.", tone: .info)
-                        return
-                    }
-                    // Stopped, or started again, under the question (sixth
-                    // audit): the old machine's clean-up then removed the new
-                    // session's sockets.
-                    let stoppedMeanwhile: Bool = {
-                        if case .error = session.vmState { return true }
-                        return session.vmState == .stopped
-                    }()
-                    if stoppedMeanwhile || MachineSessions.shared.session(for: session.configuration.id) !== session {
-                        Announcer.shared.announce("\(name) stopped while you were asked, so there was nothing to turn off.", tone: .info)
-                        return
-                    }
-                    session.forceStop()
-                    Announcer.shared.announce("\(name) was turned off.", tone: .info)
-                }
-            }
+            Button("Force Stop") { Self.forceStop(session, name: name) }
             .accessibilityLabel("Force stop \(name)")
             .accessibilityHint("Turns it off at once, without shutting down. Asks first.")
         }
@@ -1229,6 +1305,74 @@ private struct QEMUMachineRow: View {
 
     private func shutDown() {
         Self.shutDown(session, name: name) { errorMessage = $0 }
+    }
+
+    // Pause, Resume and Force Stop, shared by the row's buttons and the
+    // table's menu. The Virtual Machine menu in the menu bar has its own,
+    // for the machine in front (2026-12-09, WCAG audit H4:
+    // MachineMenuActions in app/AVMApp.swift); the words said are the same.
+
+    /// Said either way (2026-10-28, fourth audit): the button went away
+    /// and nothing was said. With what to do next (2026-12-09, WCAG
+    /// audit, words 4).
+    static func pause(_ session: VMSession, name: String, failed: @escaping (String) -> Void) {
+        Task {
+            do {
+                // What the pause came to, in its own words (2026-12-09,
+                // review of the fixes): paused, paused already, or kept
+                // paused past the Mac's sleep.
+                Announcer.shared.announce(try await session.pause().words(machine: name), tone: .info)
+            } catch {
+                failed(error.localizedDescription)
+                Announcer.shared.announce("\(name) couldn't be paused. Reason: \(reason(error)). Next: try again, or use Force Stop.", tone: .failure)
+            }
+        }
+    }
+
+    static func resume(_ session: VMSession, name: String, failed: @escaping (String) -> Void) {
+        Task {
+            do {
+                try await session.resume()
+                Announcer.shared.announce("\(name) is running again.", tone: .success)
+            } catch {
+                failed(error.localizedDescription)
+                Announcer.shared.announce("\(name) couldn't be resumed. Reason: \(reason(error)). Next: try again, or use Force Stop.", tone: .failure)
+            }
+        }
+    }
+
+    /// Asks first, Cancel the default.
+    static func forceStop(_ session: VMSession, name: String) {
+        let wasStarting = session.vmState == .starting
+        guard confirmForceStop(guest: name) else { return }
+        // Finished starting under the question (2026-10-28, fifth
+        // audit): its window came up and took the keyboard while
+        // the alert was read, and a Force Stop now would kill the
+        // machine the user was just put into.
+        if wasStarting, session.vmState == .running {
+            Announcer.shared.announce("\(name) finished starting while you were asked. It's running; use Force Stop again if you still want to turn it off.", tone: .info)
+            return
+        }
+        // Stopped, or started again, under the question (sixth
+        // audit): the old machine's clean-up then removed the new
+        // session's sockets.
+        let stoppedMeanwhile: Bool = {
+            if case .error = session.vmState { return true }
+            return session.vmState == .stopped
+        }()
+        if stoppedMeanwhile || MachineSessions.shared.session(for: session.configuration.id) !== session {
+            Announcer.shared.announce("\(name) stopped while you were asked, so there was nothing to turn off.", tone: .info)
+            return
+        }
+        session.forceStop()
+        Announcer.shared.announce("\(name) was turned off.", tone: .info)
+    }
+
+    /// An error's words without a closing full stop, to sit inside a
+    /// "Reason: … Next: …" sentence.
+    private static func reason(_ error: Error) -> String {
+        let words = error.localizedDescription
+        return words.hasSuffix(".") ? String(words.dropLast()) : words
     }
 
     /// Also the table's menu (2026-10-30 cleanup: its own copy had drifted).
@@ -1242,7 +1386,7 @@ private struct QEMUMachineRow: View {
             } catch {
                 failed(error.localizedDescription)
                 Announcer.shared.announce(
-                    "\(name) could not be shut down. Reason: \(error.localizedDescription.hasSuffix(".") ? String(error.localizedDescription.dropLast()) : error.localizedDescription). Next: try Shut Down again, or use Force Stop.",
+                    "\(name) could not be shut down. Reason: \(reason(error)). Next: try Shut Down again, or use Force Stop.",
                     tone: .failure
                 )
             }
@@ -1252,13 +1396,38 @@ private struct QEMUMachineRow: View {
 
 // MARK: - The dashboard's table (2026-10-30)
 
+/// "Last message: …" under Status (2026-12-09, WCAG audit F7: what Guest
+/// House last said, shown). A view of its own (2026-12-09, review of the
+/// WCAG fixes): it alone watches the Announcer, so an announcement redraws
+/// this line and not the whole list, which watched it before and worked
+/// out every row again each time something was said.
+private struct LastMessageLine: View {
+    @ObservedObject private var announcer = Announcer.shared
+    /// Guest House's text size, so the line follows it at once.
+    @AppStorage(TextSize.key) private var textPercent = 100
+
+    var body: some View {
+        _ = textPercent
+        return Group {
+            if !announcer.lastMessageText.isEmpty {
+                Text("Last message: \(announcer.lastMessageText)")
+                    .font(TextSize.font(.callout))
+                    .multilineTextAlignment(.center)
+                    .lineLimit(6)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
 /// One machine's row: what each column shows, which VoiceOver reads, and
 /// by column what it says instead where the two differ.
 struct MachineTableRow: Equatable {
     let id: UUID
     let cells: [String]
     var spoken: [Int: String] = [:]
-    /// Its drive isn't connected: the Drive cell is red.
+    /// Its drive isn't connected. The Drive cell says so in words, after a
+    /// warning sign (2026-12-09, WCAG audit F2: it was red text alone).
     let warning: Bool
 }
 
@@ -1282,12 +1451,24 @@ struct MachineTableView: NSViewRepresentable {
     static let columns = ["Name", "Status", "System", "Cores", "Memory", "Disk", "Drive"]
     /// Each column's share of the table's width (FittingScrollView).
     static let widths: [CGFloat] = [150, 140, 90, 50, 70, 75, 95]
-    static let rowHeight: CGFloat = 24
+    /// A row's height at the least. 2026-12-09, WCAG audit F18 (2.5.5): 44
+    /// points, not 24, so a row is a target a pointer can hit. And F10
+    /// (1.4.4, 1.4.10): a row is as tall as its tallest cell's words, which
+    /// wrap; they were cut with "…" in a narrow column or at a larger text
+    /// size (Coordinator.tableView(_:heightOfRow:)).
+    static let rowHeight: CGFloat = 44
+    /// The room a cell leaves each side of its words.
+    static let cellInset: CGFloat = 4
 
     var rows: [MachineTableRow]
     @Binding var selection: UUID?
+    /// Guest House's text size (TextSize.swift): the cells' and headers'
+    /// fonts follow it, and the rows' heights.
+    var textPercent = 100
     var primaryAction: (UUID) -> Void
     var menuItems: (UUID) -> [MachineMenuItem]
+    /// Told how tall the table is with its header and up to ten rows.
+    var heightChanged: (CGFloat) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -1318,9 +1499,14 @@ struct MachineTableView: NSViewRepresentable {
         table.setAccessibilityLabel("Virtual machines")
         let scroll = FittingScrollView()
         scroll.shares = Self.widths
+        // The words wrap to a column's width, so the rows are measured
+        // again when the columns are fitted to a new one.
+        scroll.widthsChanged = { [weak coordinator = context.coordinator] in coordinator?.columnsWereFitted() }
         scroll.documentView = table
         scroll.hasVerticalScroller = true
         scroll.borderType = .bezelBorder
+        context.coordinator.textPercent = textPercent
+        context.coordinator.applyHeaderFont()
         return scroll
     }
 
@@ -1328,7 +1514,15 @@ struct MachineTableView: NSViewRepresentable {
         let coordinator = context.coordinator
         coordinator.parent = self
         guard let table = scroll.documentView as? NSTableView else { return }
-        if coordinator.rows != rows {
+        if coordinator.textPercent != textPercent {
+            // The text size was changed in Guest House Settings: every
+            // cell in its new font, every row measured again.
+            coordinator.textPercent = textPercent
+            coordinator.rows = rows
+            coordinator.applyHeaderFont()
+            table.reloadData()
+            coordinator.reportHeight()
+        } else if coordinator.rows != rows {
             // Only the rows that changed, when the list is the same
             // machines (2026-11-10, audit of that day #40): a whole reload
             // at every status or disk figure can drop VoiceOver's place.
@@ -1337,8 +1531,11 @@ struct MachineTableView: NSViewRepresentable {
             if old.map(\.id) == rows.map(\.id) {
                 let changed = IndexSet(rows.indices.filter { old[$0] != rows[$0] })
                 table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+                // A longer status may need another line.
+                coordinator.measureAgain(changed)
             } else {
                 table.reloadData()
+                coordinator.reportHeight()
             }
         }
         if let index = rows.firstIndex(where: { $0.id == selection }), table.selectedRow != index {
@@ -1350,22 +1547,116 @@ struct MachineTableView: NSViewRepresentable {
         var parent: MachineTableView
         var rows: [MachineTableRow] = []
         weak var table: NSTableView?
+        var textPercent = 100
+        /// Measures a cell's words at a column's width.
+        private let measure: NSTextFieldCell = {
+            let cell = NSTextFieldCell(textCell: "")
+            cell.wraps = true
+            cell.lineBreakMode = .byWordWrapping
+            return cell
+        }()
+        private var reportedHeight: CGFloat = 0
+        private var fitPending = false
 
         init(_ parent: MachineTableView) { self.parent = parent }
 
         func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
+        // MARK: Rows as tall as their words (2026-12-09, WCAG audit F10, F18)
+
+        /// The height the tallest cell's wrapped words need, and 44 points
+        /// at the least.
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+            guard row < rows.count else { return MachineTableView.rowHeight }
+            measure.font = TextSize.nsFont(.body)
+            var tallest: CGFloat = 0
+            for (index, column) in tableView.tableColumns.enumerated() where index < rows[row].cells.count {
+                measure.stringValue = rows[row].cells[index]
+                let width = max(column.width - MachineTableView.cellInset * 2, 20)
+                let size = measure.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 10_000))
+                tallest = max(tallest, size.height)
+            }
+            return max(MachineTableView.rowHeight, tallest.rounded(.up) + 12)
+        }
+
+        /// The headers in the chosen text size, and the header tall enough
+        /// for them. At 100 percent they're as the system makes them: never
+        /// touched, or put back to the font and height they had.
+        func applyHeaderFont() {
+            guard let table, let header = table.headerView else { return }
+            guard textPercent != 100 || headerScaled else { return }
+            if !headerScaled {
+                standardHeaderFont = table.tableColumns.first?.headerCell.font
+                standardHeaderHeight = header.frame.height > 0 ? header.frame.height : 28
+            }
+            headerScaled = textPercent != 100
+            let scaled = TextSize.nsFont(.subheadline)
+            let font = headerScaled ? scaled : (standardHeaderFont ?? NSFont.systemFont(ofSize: NSFont.smallSystemFontSize))
+            for column in table.tableColumns { column.headerCell.font = font }
+            let wanted = headerScaled
+                ? max(standardHeaderHeight, (scaled.ascender - scaled.descender + scaled.leading).rounded(.up) + 12)
+                : standardHeaderHeight
+            if abs(header.frame.height - wanted) >= 1 {
+                header.setFrameSize(NSSize(width: header.frame.width, height: wanted))
+                table.enclosingScrollView?.tile()
+            }
+            header.needsDisplay = true
+        }
+        private var headerScaled = false
+        private var standardHeaderFont: NSFont?
+        private var standardHeaderHeight: CGFloat = 28
+
+        /// The columns were fitted to a new width (FittingScrollView): the
+        /// words wrap differently now. Once per pass, and not inside the
+        /// scroll view's own layout.
+        func columnsWereFitted() {
+            guard !fitPending else { return }
+            fitPending = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.fitPending = false
+                self.measureAgain(IndexSet(integersIn: 0..<self.rows.count))
+            }
+        }
+
+        /// Asks the table to take these rows' heights again, with no
+        /// animation, then says how tall the table is now.
+        func measureAgain(_ changed: IndexSet) {
+            guard let table else { return }
+            let valid = changed.filteredIndexSet { $0 < table.numberOfRows }
+            if !valid.isEmpty {
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    table.noteHeightOfRows(withIndexesChanged: valid)
+                }
+            }
+            reportHeight()
+        }
+
+        /// The header and up to ten rows, so SwiftUI gives the table that
+        /// much room and every row of a short list shows.
+        func reportHeight() {
+            guard let table else { return }
+            var total = (table.headerView?.frame.height ?? 0) + 4
+            if rows.isEmpty { total += MachineTableView.rowHeight }
+            for row in 0..<min(rows.count, 10) {
+                total += tableView(table, heightOfRow: row) + table.intercellSpacing.height
+            }
+            guard abs(total - reportedHeight) >= 1 else { return }
+            reportedHeight = total
+            // Not during SwiftUI's own update of the view.
+            DispatchQueue.main.async { [weak self] in self?.parent.heightChanged(total) }
+        }
+
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard let tableColumn, let column = tableView.tableColumns.firstIndex(of: tableColumn), row < rows.count else { return nil }
-            let cell: NSTableCellView
-            if let reused = tableView.makeView(withIdentifier: tableColumn.identifier, owner: self) as? NSTableCellView {
+            let cell: WrappingTableCellView
+            if let reused = tableView.makeView(withIdentifier: tableColumn.identifier, owner: self) as? WrappingTableCellView {
                 cell = reused
             } else {
-                cell = NSTableCellView()
+                cell = WrappingTableCellView()
                 cell.identifier = tableColumn.identifier
                 let field = NSTextField(labelWithString: "")
-                field.lineBreakMode = .byTruncatingTail
-                field.translatesAutoresizingMaskIntoConstraints = false
                 // Each machine's name a heading (2026-10-30, a tester: with
                 // headings there, a VoiceOver user goes by them first), so
                 // VO-Command-H goes machine to machine in the table too;
@@ -1376,19 +1667,28 @@ struct MachineTableView: NSViewRepresentable {
                 label.isEditable = false
                 label.isSelectable = false
                 label.isHeading = column == 0
+                // 2026-12-09, WCAG audit F10: the words wrap, on as many
+                // lines as they need; they were cut with "…". The cell
+                // places the field itself (WrappingTableCellView).
+                label.wraps = true
+                label.isScrollable = false
+                label.usesSingleLineMode = false
+                label.lineBreakMode = .byWordWrapping
+                label.truncatesLastVisibleLine = true
                 field.cell = label
+                field.autoresizingMask = []
                 cell.addSubview(field)
                 cell.textField = field
-                NSLayoutConstraint.activate([
-                    field.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-                    field.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-                    field.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-                ])
             }
             let item = rows[row]
+            // In Guest House's text size (TextSize.swift).
+            cell.textField?.font = TextSize.nsFont(.body)
             cell.textField?.stringValue = item.cells[column]
             (cell.textField?.cell as? TableLabelCell)?.spoken = item.spoken[column]
-            cell.textField?.textColor = item.warning && column == MachineTableView.columns.count - 1 ? .systemRed : .labelColor
+            // 2026-12-09, WCAG audit F2: never red (3 to 1 on the list). A
+            // drive that isn't connected is said in the cell's own words.
+            cell.textField?.textColor = .labelColor
+            cell.placeField()
             return cell
         }
 
@@ -1439,6 +1739,9 @@ struct MachineTableView: NSViewRepresentable {
 final class FittingScrollView: NSScrollView {
     /// Each column's share of the width, in the table's column order.
     var shares: [CGFloat] = []
+    /// Called when a column was given a new width (2026-12-09): the rows'
+    /// heights go by the columns' widths now.
+    var widthsChanged: (() -> Void)?
 
     override func tile() {
         super.tile()
@@ -1446,10 +1749,59 @@ final class FittingScrollView: NSScrollView {
         let width = contentSize.width - table.intercellSpacing.width * CGFloat(table.tableColumns.count)
         let total = shares.reduce(0, +)
         guard width > 0, total > 0 else { return }
-        for (column, share) in zip(table.tableColumns, shares) {
-            let fitted = max((width * share / total).rounded(.down), column.minWidth)
-            if abs(column.width - fitted) >= 1 { column.width = fitted }
+        let columns = Array(zip(table.tableColumns, shares))
+        var fitted = columns.map { column, share in max((width * share / total).rounded(.down), column.minWidth) }
+        // 2026-12-09, review of the WCAG fixes: in a narrow window the
+        // narrow columns (Cores, Memory, Disk) stop at their least width,
+        // and the columns together were then wider than the table: at the
+        // window's least width, 480, the last one, Drive, with its "not
+        // connected" warning, was cut by some 33 points. What the narrow
+        // ones can't give up is taken from those with width to spare, in
+        // proportion to what each has over its least. All seven fit from
+        // 350 points of table, which the window's least width leaves even
+        // with both scroll bars showing.
+        let excess = fitted.reduce(0, +) - width
+        if excess > 0 {
+            let spare = zip(fitted, columns).map { max($0 - $1.0.minWidth, 0) }
+            let allSpare = spare.reduce(0, +)
+            if allSpare > 0 {
+                let taken = min(excess, allSpare)
+                for index in fitted.indices {
+                    fitted[index] -= (spare[index] / allSpare * taken).rounded(.up)
+                }
+            }
         }
+        var changed = false
+        for ((column, _), wanted) in zip(columns, fitted) {
+            if abs(column.width - wanted) >= 1 { column.width = wanted; changed = true }
+        }
+        if changed { widthsChanged?() }
+    }
+}
+
+/// A table cell whose words wrap (2026-12-09, WCAG audit F10): it gives its
+/// label the cell's width and the height its lines need, in the middle of
+/// the row. By frame, not by constraints, so the height the table was told
+/// (heightOfRow) and the height the words take can't come to differ.
+final class WrappingTableCellView: NSTableCellView {
+    func placeField() {
+        guard let field = textField, let cell = field.cell else { return }
+        let inset = MachineTableView.cellInset
+        let width = max(bounds.width - inset * 2, 1)
+        let wanted = cell.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 10_000)).height.rounded(.up)
+        let height = max(min(wanted, bounds.height), 1)
+        let frame = NSRect(x: inset, y: ((bounds.height - height) / 2).rounded(.down), width: width, height: height)
+        if field.frame != frame { field.frame = frame }
+    }
+
+    override func resizeSubviews(withOldSize oldSize: NSSize) {
+        super.resizeSubviews(withOldSize: oldSize)
+        placeField()
+    }
+
+    override func layout() {
+        super.layout()
+        placeField()
     }
 }
 
@@ -1631,7 +1983,8 @@ enum DashboardStatus {
             // while running kept its old one here.
             let name = VMStore.shared?.configurations.first { $0.id == session.configuration.id }?.name ?? session.configuration.name
             switch session.vmState {
-            case .stopped:            parts.append("\(name) is stopped.")
+            // 2026-12-09, WCAG audit, words 6: "shut down", as the table says.
+            case .stopped:            parts.append("\(name) is shut down.")
             case .starting:
                 parts.append("\(name) is starting.")
                 if let install = session.manager.spokenInstallStatus() { parts.append(install) }

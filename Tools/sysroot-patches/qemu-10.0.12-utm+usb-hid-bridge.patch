@@ -13,7 +13,9 @@ Frames on the chardev: a type byte, a little-endian 16-bit length, and
 that many bytes. 1: an input report, to the guest. 2: an output report,
 from the guest (interrupt OUT or SET_REPORT output: braille cells, a
 controller's rumble). 3: a feature report, from the guest. GET_REPORT
-(input) answers with the last input report; feature GET_REPORT stalls.
+(input) answers with the last input report; a feature GET_REPORT is passed
+to the helper and answered when its frame 5 arrives, or stalls after a
+second.
 
 --- a/hw/usb/meson.build
 +++ b/hw/usb/meson.build
@@ -28,7 +30,7 @@ controller's rumble). 3: a feature report, from the guest. GET_REPORT
  system_ss.add(when: 'CONFIG_USB_STORAGE_BOT', if_true: files('dev-storage-bot.c'))
 --- /dev/null
 +++ b/hw/usb/dev-hid-bridge.c
-@@ -0,0 +1,620 @@
+@@ -0,0 +1,621 @@
 +/*
 + * USB HID bridge: a USB HID device whose reports come from outside QEMU
 + * (AVM, 2026-10-27)
@@ -47,7 +49,8 @@ controller's rumble). 3: a feature report, from the guest. GET_REPORT
 + *   2  output report, from the guest (braille cells, a controller's rumble)
 + *   3  feature report, from the guest (SET_REPORT of type feature)
 + * Input reports queue until the guest reads them; GET_REPORT is answered
-+ * with the last input report of that ID, and feature GET_REPORT stalls.
++ * with the last input report of that ID. A feature GET_REPORT is passed on
++ * (frame 4) and answered by frame 5, or stalls after a second.
 + *
 + * This work is licensed under the terms of the GNU GPL, version 2 or later.
 + */
@@ -162,7 +165,7 @@ controller's rumble). 3: a feature report, from the guest. GET_REPORT
 +    } else {
 +        p->status = USB_RET_STALL;
 +    }
-+    usb_packet_complete(&s->dev, p);
++    usb_generic_async_ctrl_complete(&s->dev, p);
 +}
 +
 +static void pending_get_timeout(void *opaque)

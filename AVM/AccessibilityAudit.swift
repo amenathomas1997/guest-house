@@ -395,6 +395,21 @@ private final class Auditor {
             Screen(name: "What's New", size: WhatsNewView.size, headings: title("What's New in Guest House")) {
                 host(WhatsNewView(title: "What's New in Guest House", notes: ReleaseNotes.recent, close: {}))
             },
+            // Recent Messages and Words Guest House Uses (2026-12-09, WCAG
+            // audit W1 and W8: RecentMessages.swift, Glossary.swift).
+            Screen(name: "Recent Messages", size: NSSize(width: 620, height: 480), headings: title("Recent Messages")) {
+                host(RecentMessagesView(close: {}))
+            },
+            Screen(name: "Words Guest House Uses", size: NSSize(width: 600, height: 560), headings: title("Words Guest House Uses")) {
+                host(GlossaryView(close: {}))
+            },
+            // The guide in its own window (W14), with the guide the build
+            // put in the app; a few lines stand in when it isn't there.
+            Screen(name: "Guest House Guide", size: NSSize(width: 680, height: 620), headings: []) {
+                let text = HelpGuide.bundledGuide.flatMap { try? String(contentsOf: $0, encoding: .utf8) }
+                    ?? "# Guest House Guide\n\nA paragraph.\n\n## A heading\n\n- An item\n"
+                return host(GuideView(blocks: HelpGuide.blocks(from: text), close: {}))
+            },
         ]
     }
 

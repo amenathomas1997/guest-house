@@ -46,17 +46,28 @@ done
 
 fail() {
     echo "FAILED: $1"
-    command -v say >/dev/null && say "The macOS machine test failed." || true
+    # The "Next:" line too (2026-12-09, tenth audit #6.14): a second
+    # argument was passed below and never printed.
+    if [ -n "${2:-}" ]; then echo "Next: $2"; fi
+    # A minute at most (2026-12-09): with the Mac's sound output not answering, say waited without end and the script with it.
+    command -v say >/dev/null && perl -e 'alarm shift; exec @ARGV' 60 say "The macOS machine test failed." || true
     exit 1
 }
 
+# 2026-12-09, tenth audit #6.14: Guest House keeps its installers under its
+# own identifier since the rename of 2026-11-12 (MacGuest.swift), and this
+# still looked only under the old one, so it found nothing, or an old
+# installer left there. The new folder first, then the old. Only read.
 if [ -z "$IPSW" ]; then
-    IPSW=$(ls -t "$HOME/Library/Application Support/com.fullcircleat.AVM/macos-restore-images/"*.ipsw 2>/dev/null | head -1 || true)
+    for support in com.fullcircleat.GuestHouse com.fullcircleat.AVM; do
+        IPSW=$(ls -t "$HOME/Library/Application Support/$support/macos-restore-images/"*.ipsw 2>/dev/null | head -1 || true)
+        [ -z "$IPSW" ] || break
+    done
 fi
 # A reused machine is installed already (2026-10-30): no installer needed.
 [ -n "$REUSE" ] && [ -z "$IPSW" ] && IPSW="$REUSE/none.ipsw"
-[ -n "$REUSE" ] || { [ -n "$IPSW" ] && [ -f "$IPSW" ]; } || fail "No macOS installer. Pass one with --ipsw, or make a macOS machine in Guest House once so it downloads one."
-[ -x "$APP/Contents/MacOS/Guest House" ] || fail "No Guest House build at $APP. Build Guest House first, or pass --app."
+[ -n "$REUSE" ] || { [ -n "$IPSW" ] && [ -f "$IPSW" ]; } || fail "No macOS installer." "Pass one with --ipsw, or make a macOS machine in Guest House once so it downloads one."
+[ -x "$APP/Contents/MacOS/Guest House" ] || fail "No Guest House build at $APP." "Build Guest House first, or pass --app."
 
 WORK="${REUSE:-$HOME/Library/Caches/AVM-build/macos-test-$(date +%Y%m%d-%H%M%S)}"
 mkdir -p "$WORK"
@@ -80,7 +91,7 @@ if [ $CODE -eq 0 ]; then
     echo "PASSED in $MINUTES minutes."
     # A --reuse folder is the caller's machine (2026-11-01 audit).
     if [ $KEEP -eq 1 ] || [ -n "$REUSE" ]; then echo "   The test machine is kept in $WORK"; else rm -rf "$WORK"; fi
-    command -v say >/dev/null && say "The macOS machine test passed." || true
+    command -v say >/dev/null && perl -e 'alarm shift; exec @ARGV' 60 say "The macOS machine test passed." || true
 else
     echo
     echo "   The test machine is kept in $WORK"

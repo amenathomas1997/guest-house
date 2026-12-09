@@ -37,7 +37,7 @@ enum Tour {
                  text: "A second keyboard, USB or Bluetooth, can type only into Windows. Choose it in the Windows machine's Settings, under Devices, Keyboard for Windows. Your Mac's keyboard stays with the Mac and VoiceOver, and Windows stays out of Command-Tab.",
                  tryIt: nil),
         TourStep(title: "Hearing the screen",
-                 text: "Command-Shift-O reads the machine's whole screen aloud at any time, such as during Setup or a restart, when no screen reader is running, and Command-Option-Shift-O describes what it looks like. Command-Shift-I says how the machine is doing.",
+                 text: "Command-Shift-O reads the machine's whole screen aloud at any time, such as during Setup or a restart, when no screen reader is running, and Command-Option-Shift-O describes what it looks like. Command-Shift-I says how the machine is doing. If you miss something Guest House said, Command-Option-Shift-A says it again, and Command-Option-Shift-X stops Guest House's own voice.",
                  tryIt: "With a machine running, press Command-Shift-O."),
         TourStep(title: "Files, folders and the clipboard",
                  text: "Command-Shift-F sends a file from the Mac to the machine's Downloads folder; in Finder, Send to Virtual Machine in Quick Actions does the same. Command-Shift-V types the Mac's clipboard into the machine, even where pasting doesn't work. A shared folder, set in the machine's Settings under Sharing, is a folder on the Mac and in the machine at once.",
@@ -46,22 +46,29 @@ enum Tour {
                  text: "Command-Shift-U sends a USB device to the machine, such as a braille display, and Command-Shift-M gives devices back to the Mac. Command-Shift-B does the same for Bluetooth. The machine can also use your Mac's printers, camera and microphone, set in its Settings.",
                  tryIt: nil),
         TourStep(title: "When things go wrong",
-                 text: "Restore points, in a machine's Settings under Startup and Recovery, take it back to an earlier moment. If a machine stops answering, Command-Shift-R resets it after asking. Report a Problem, in the Help menu, sends Guest House's log to the Guest House team.",
+                 text: "Restore points, in a machine's Settings under Startup and Recovery, take it back to an earlier moment. If a machine stops answering, Command-Shift-R resets it after asking. Report a Problem, in the Help menu, puts a report on the clipboard and opens a page to paste it into. Nothing is sent until you send it.",
                  tryIt: nil),
         TourStep(title: "Ready when you are",
-                 text: "Turn on Open Guest House When You Log In, in Guest House's Settings, and Start When Guest House Opens on a machine's row, and that machine is up and talking when your Mac starts. That's the tour. Enjoy Guest House.",
+                 text: "Turn on Open Guest House when you log in, in Guest House's Settings, and Start When Guest House Opens on a machine's row, and that machine is up and talking when your Mac starts. That's the tour. Enjoy Guest House.",
                  tryIt: nil),
     ]
 
     private static var window: NSWindow?
     private static var closeObserver: NSObjectProtocol?
 
+    /// The size it opens at, and the smallest it goes (2026-12-09, WCAG
+    /// audit F10, 1.4.4 and 1.4.10): it was fixed at 560 by 360 with no way
+    /// to scroll, so larger text would have been cut off.
+    static let size = NSSize(width: 560, height: 360)
+    static let smallestSize = NSSize(width: 400, height: 280)
+
     static func show() {
         window?.close()
-        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 560, height: 360),
-                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let panel = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = "Guest House Tour"
         panel.isReleasedWhenClosed = false
+        panel.contentMinSize = smallestSize
         // Closing it stops the system voice too; with VoiceOver off there
         // was no stopping a long step (2026-11-01 audit).
         panel.contentView = NSHostingView(rootView: TourView {
@@ -103,17 +110,27 @@ struct TourView: View {
     var body: some View {
         let step = Tour.steps[index]
         VStack(alignment: .leading, spacing: 14) {
-            Text("Step \(index + 1) of \(Tour.steps.count): \(step.title)")
-                .font(.title2)
-                .accessibilityAddTraits(.isHeader)
-            Text(step.text)
-                .fixedSize(horizontal: false, vertical: true)
-            if let tryIt = step.tryIt {
-                Text("Try it: \(tryIt)")
-                    .font(.callout)
-                    .fixedSize(horizontal: false, vertical: true)
+            // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): the step's words
+            // scroll, in a window of any size, at the chosen text size; the
+            // buttons stay in view below them.
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    Text("Step \(index + 1) of \(Tour.steps.count): \(step.title)")
+                        .font(TextSize.font(.title2))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                        .accessibilityHeading(.h1)
+                    Text(step.text)
+                        .font(TextSize.font(.body))
+                        .fixedSize(horizontal: false, vertical: true)
+                    if let tryIt = step.tryIt {
+                        Text("Try it: \(tryIt)")
+                            .font(TextSize.font(.callout))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Spacer()
             HStack {
                 Button("Back") { move(-1) }
                     .disabled(index == 0)
@@ -129,7 +146,9 @@ struct TourView: View {
             }
         }
         .padding(24)
-        .frame(width: 560, height: 360)
+        .frame(minWidth: Tour.smallestSize.width, idealWidth: Tour.size.width, maxWidth: .infinity,
+               minHeight: Tour.smallestSize.height, idealHeight: Tour.size.height, maxHeight: .infinity)
+        .textSizeRoot()
     }
 
     private func move(_ by: Int) {

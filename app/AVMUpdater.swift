@@ -219,11 +219,15 @@ final class UpdateAnnouncer: NSObject, SPUUpdaterDelegate, SPUStandardUserDriver
             if let build { found?(build) }
             let inGuest = machineHasKeyboard
             AVMLog.write("Guest House: Updates — found version \(version).")
+            // 2026-12-09, WCAG audit F9 (2.2.4): a notice that can wait,
+            // so it is held with the others (`routine`) while a machine's
+            // screen reader talks, or until asked for when that is chosen.
             Announcer.shared.announce(
                 inGuest
                     ? "Guest House \(version) is available. Its window opens when you leave \(FocusLockManager.shared?.guestName ?? MacGuestRunner.shared.nameWithKeyboard ?? "the machine")."
                     : "Guest House \(version) is available. Its window is in Guest House, or opens when you switch to Guest House.",
-                tone: .info
+                tone: .info,
+                routine: true
             )
         }
     }
@@ -260,6 +264,23 @@ struct ReleaseNote {
 enum ReleaseNotes {
     /// Newest first.
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "0.4.65", changes: [
+            "This release follows a top to bottom review of Guest House's code and a full accessibility review against WCAG 2.2 at its strictest level, AAA. Everything they found is fixed. The larger changes are below.",
+            "Fixed: Export and Back Up refused most Windows machines, saying Guest House couldn't clear the setup answers from the install volume. They work again.",
+            "Fixed: Guest House could freeze when your Mac's sound output wasn't answering, for example a wireless headset that is off with its receiver still plugged in.",
+            "Fixed: a faulty program inside a machine could make Guest House quit at every launch.",
+            "New: Recent Messages, in the Window menu, Command-Shift-J. It lists the last 100 things Guest House said, so you can read them again, with a braille display too. The list of machines also shows the last message under Status.",
+            "New in the Virtual Machine menu, and they work from inside a machine as well: Say Last Message Again is Command-Option-Shift-A. Stop Speaking is Command-Option-Shift-X. Say Held Messages is Command-Option-Shift-N.",
+            "New in Settings, under General: a text size from 100 to 200 percent for every Guest House window, a volume for Guest House's own voice, Play sounds, Speak progress automatically, and Hold notices that can wait until I ask.",
+            "New in the Help menu: Words Guest House Uses explains the technical words, with a search field. Guest House Guide opens the guide in a window of its own, with no internet needed.",
+            "The Virtual Machine menu now has Pause, Resume, Save, Shut Down and Force Stop for the machine in front, and Windows Apps in the Dock, to keep a Windows app in the Dock or remove it.",
+            "A machine's window now says where your keyboard is, in a bar at the top, and shows a frame round the screen while the machine has it. With a mouse or trackpad, pushing the pointer against the top edge of the machine's screen for a second and a half brings the keyboard back to the Mac. Both have switches in Settings, under Keyboard.",
+            "Shut Down gives you more time. When a machine is slow to shut down, Guest House now warns you 30 seconds before it makes Windows close its apps without saving. Press Command-Shift-E to enter the machine and answer Windows first: Guest House waits for as long as you are in it.",
+            "You can now show a password while you type it, when making a machine and when reinstalling Windows.",
+            "About 140 error messages were rewritten. Each now says what happened and one thing to do next, in plain words.",
+            "Key names are now spoken without the word dash, and every name VoiceOver speaks for a button begins with the words on the button.",
+            "Smaller fixes: switching to a Windows app with Command-Tab no longer starts a machine that is shut down. Resume sets the machine's clock. New Ubuntu machines play sound at the rate Guest House uses. The notice that Windows wants your microphone no longer comes while Windows is still starting.",
+        ]),
         ReleaseNote(version: "0.4.64", changes: [
             "New: Guest House now tells you when Windows tries to use a microphone it isn't allowed. A machine can only hear your Mac's microphone when Let Windows use your Mac's microphone is on in its Settings, and that is off until you turn it on. Until now, a call in Windows, in Zoom for example, simply sent silence and nothing said why. Now, the first time something in Windows starts listening, Guest House says the microphone is off for that machine and how to turn it on.",
             "To turn it on: shut the machine down, open its Settings, turn on Let Windows use your Mac's microphone under Microphone, and start it again. macOS asks once whether Guest House may use the microphone.",
@@ -321,7 +342,10 @@ enum ReleaseNotes {
         ReleaseNote(version: "0.4.52", changes: [
             "Control keys now go to the machine while your keyboard is in it. Control-Tab, Control-Shift-Tab, Control-Space, Control-F4 and Control-F6 were being taken by the Mac before Windows saw them, most of all with VoiceOver on. Guest House now takes every Control key for the machine first. If one still doesn't arrive, please tell me which.",
             "A few keys are taken by macOS before any app sees them: Control with the arrows when the Mac's Mission Control and Spaces shortcuts are on, Control-Space on a Mac with more than one keyboard language, and Command-Space for Spotlight. Guest House's Settings, under Keyboard, has a new button, Give Machines the Mac's Shortcut Keys. It asks macOS to allow Guest House under Accessibility, and Guest House then turns those shortcuts off only while your keyboard is in a machine. They come back the moment you return to the Mac, and VoiceOver's Command-F5 always stays. This part is new and I'd like to hear whether it works for you.",
-            "Without that, Guest House tells you once, when a Windows machine starts, which of those keys your Mac is keeping and where to turn them off.",
+            // 2026-12-09, tenth audit #5.7: "which of those Control keys", not
+            // "which of those keys". The notice (MacKeptKeys) is about the
+            // Control keys only and never named Command-Space.
+            "Without that, Guest House tells you once, when a Windows machine starts, which of those Control keys your Mac is keeping and where to turn them off.",
         ]),
         // fork-only
         ReleaseNote(version: "0.4.51", changes: [
@@ -569,8 +593,11 @@ enum ReleaseNotes {
         let defaults = UserDefaults.standard
         let last = defaults.string(forKey: seenKey)
         guard last != current else { return }
-        // A moment for the machine list to load.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+        // A moment for the machine list to load, and (2026-12-09, tenth audit
+        // #4.3) for the machine chosen to start when Guest House opens to have
+        // been started: BackgroundMode does that two seconds in at the latest,
+        // and showWhenOnTheMac then waits for it.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
             let notes: [ReleaseNote]
             if let last {
                 notes = since(last)
@@ -594,12 +621,24 @@ enum ReleaseNotes {
 
     static func showRecent() { show(recent) }
 
-    private static func showWhenOnTheMac(_ notes: [ReleaseNote]) {
+    private static func showWhenOnTheMac(_ notes: [ReleaseNote], settling: Bool = false) {
+        // 2026-12-09, tenth audit #4.3: nor while a machine that takes the
+        // keyboard is on its way up. One started as Guest House opened was
+        // still starting when this window opened; when it reached running
+        // its own window came forward and took the keyboard, part way
+        // through the notes, which were already marked seen. A session not
+        // yet "starting" is "stopped" (its Start is waiting). Once none is
+        // left, one more look (`settling`) lets the keyboard go in, after
+        // which the wait for the lock, below, holds; a start that failed
+        // shows the notes then.
+        let onItsWayUp = MachineSessions.shared.sessions.values.contains {
+            $0.entersOnFirstShow && ($0.vmState == .starting || $0.vmState == .stopped)
+        }
         // Nor at a quiet login (2026-11-09, fifth audit #31): Guest House's windows
         // stay away until the user opens Guest House, and this took the front from
         // whatever they had started. It waits for that, as for the lock.
-        guard !machineHasKeyboard, !BackgroundMode.shared.quietUntilOpened else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { showWhenOnTheMac(notes) }
+        guard !machineHasKeyboard, !BackgroundMode.shared.quietUntilOpened, !onItsWayUp, !settling else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { showWhenOnTheMac(notes, settling: onItsWayUp) }
             return
         }
         // Seen once shown (2026-11-01 audit): marked earlier, quitting with
@@ -612,10 +651,13 @@ enum ReleaseNotes {
         guard !notes.isEmpty else { return }
         window?.close()
         let title = notes.count == 1 ? "What's New in Guest House \(notes[0].version)" : "What's New in Guest House"
+        // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): resizable, so larger
+        // text and a small screen both fit. It was fixed at 540 by 460.
         let panel = NSWindow(contentRect: NSRect(origin: .zero, size: WhatsNewView.size),
-                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = title
         panel.isReleasedWhenClosed = false
+        panel.contentMinSize = WhatsNewView.smallestSize
         panel.contentView = NSHostingView(rootView: WhatsNewView(title: title, notes: notes) { window?.close() })
         panel.center()
         window = panel
@@ -624,38 +666,52 @@ enum ReleaseNotes {
     }
 }
 
-/// The notes: a heading per version, a line per change, and OK.
+/// The notes: a heading per version, a row per change, and OK.
+///
+/// 2026-12-09, WCAG audit W10 (1.3.1, 2.4.6, 2.4.10): the changes are rows
+/// of a real list, so VoiceOver and a braille display read them one by one
+/// and say each one's place, "2 of 5"; they were loose texts beside a
+/// hidden bullet, with no count. The window's title is a level 1 heading
+/// and each version a level 2 heading; both were headings of no level.
+/// The Up and Down Arrow keys move through the list, which scrolls it for
+/// someone who uses the keyboard without VoiceOver.
+/// F10 (1.4.4, 1.4.10): any size from `smallestSize` up, and the text
+/// follows the Text size setting.
 struct WhatsNewView: View {
+    /// The size it opens at.
     static let size = NSSize(width: 540, height: 460)
+    static let smallestSize = NSSize(width: 380, height: 300)
     let title: String
     let notes: [ReleaseNote]
     let close: () -> Void
+    @State private var selection: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text(title)
-                .font(.title)
+                .font(TextSize.font(.title))
+                .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 18) {
-                    ForEach(notes, id: \.version) { note in
-                        VStack(alignment: .leading, spacing: 10) {
-                            if notes.count > 1 {
-                                Text("Guest House \(note.version)")
-                                    .font(.title3.bold())
-                                    .accessibilityAddTraits(.isHeader)
-                            }
-                            ForEach(note.changes, id: \.self) { change in
-                                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                                    Text("•").accessibilityHidden(true)
-                                    Text(change).fixedSize(horizontal: false, vertical: true)
-                                }
-                            }
+                .accessibilityHeading(.h1)
+            List(selection: $selection) {
+                ForEach(notes, id: \.version) { note in
+                    if notes.count > 1 {
+                        Section {
+                            changes(of: note)
+                        } header: {
+                            Text("Guest House \(note.version)")
+                                .font(TextSize.font(.title3).bold())
+                                .foregroundStyle(.primary)
+                                .accessibilityAddTraits(.isHeader)
+                                .accessibilityHeading(.h2)
                         }
+                    } else {
+                        changes(of: note)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .listStyle(.inset)
+            .accessibilityLabel("Changes")
             HStack {
                 Spacer()
                 Button("OK", action: close)
@@ -663,6 +719,27 @@ struct WhatsNewView: View {
             }
         }
         .padding(24)
-        .frame(width: Self.size.width, height: Self.size.height)
+        .frame(minWidth: Self.smallestSize.width, idealWidth: Self.size.width, maxWidth: .infinity,
+               minHeight: Self.smallestSize.height, idealHeight: Self.size.height, maxHeight: .infinity)
+        .textSizeRoot()
+    }
+
+    private func changes(of note: ReleaseNote) -> some View {
+        ForEach(Array(note.changes.enumerated()), id: \.offset) { index, change in
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("•")
+                    .font(TextSize.font(.body))
+                Text(change)
+                    .font(TextSize.font(.body))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.vertical, 2)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .tag("\(note.version) \(index)")
+            // One element a change: its words, then its place in the version.
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(change)
+            .accessibilityValue("\(index + 1) of \(note.changes.count)")
+        }
     }
 }

@@ -45,7 +45,7 @@ extension VMManager {
             let restart = parts[3] == "True" ? " A restart is waiting to finish installing updates." : ""
             return "\(name)'s drive C is \(parts[0]) percent full, with \(parts[1]) gigabytes free. \(Self.updatesPhrase(parts[2]))\(restart)"
         } catch {
-            return "\(name) didn't answer. Its guest agent may not be running yet. Reason: \(error.localizedDescription)"
+            return "\(name) didn't answer. Guest House's agent in it may not be running yet. Reason: \(error.localizedDescription)"
         }
     }
 

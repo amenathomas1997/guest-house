@@ -71,10 +71,23 @@ done
 # By the date in the name, not the folder's modification time: the newest
 # install has every feature the tests expect (an older Debian lacks the
 # shared folder's sign-in script, 2026-10-28).
-newest() { ls -d "$CACHE"/$1 2>/dev/null | sort | tail -1; }
+# Not a folder an install test is still working in, or one it left after
+# failing (2026-12-09, tenth audit #6.16; the audit of 2026-11-05, #29):
+# both have the newest name. The install tests keep a file named
+# .avm-install-unfinished in the folder until the install has passed.
+test_machines() {
+    local d
+    # shellcheck disable=SC2231
+    for d in "$CACHE"/$1; do
+        [ -d "$d" ] || continue
+        [ ! -e "$d/.avm-install-unfinished" ] || continue
+        echo "$d"
+    done | sort
+}
+newest() { test_machines "$1" | tail -1; }
 # None when there's only one (2026-10-31): the newest again ran "two
 # machines" on one machine twice, which can't start.
-second_newest() { local all; all="$(ls -d "$CACHE"/$1 2>/dev/null | sort)"; [ "$(echo "$all" | grep -c .)" -ge 2 ] && echo "$all" | tail -2 | head -1; }
+second_newest() { local all; all="$(test_machines "$1")"; [ "$(echo "$all" | grep -c .)" -ge 2 ] && echo "$all" | tail -2 | head -1; }
 [ -n "$WINDOWS" ] || WINDOWS="$(newest 'install-test-*')"
 [ -n "$DEBIAN" ] || DEBIAN="$(newest 'debian-test-*')"
 [ -n "$DEBIAN2" ] || DEBIAN2="$(second_newest 'debian-test-*')"
@@ -91,7 +104,9 @@ mkdir -p "$OUT"
 # Not cut off while Guest House is open (2026-10-30, avm-own-copy.sh).
 . "$(dirname "$0")/avm-own-copy.sh"
 avm_own_copy "$APP" test || { echo "Couldn't make a copy of Guest House for the tests."; exit 1; }
-trap '[ -z "$AVM_COPY_DIR" ] || rm -rf "$AVM_COPY_DIR"' EXIT
+# The lock is taken further down, once it's known that tests will run.
+LOCK=""; LOCKED=0
+trap '[ -z "$AVM_COPY_DIR" ] || rm -rf "$AVM_COPY_DIR"; if [ "$LOCKED" = 1 ]; then rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null; fi' EXIT
 if [ "$AVM_COPY" != "$APP" ]; then
     echo "Guest House is open, so the tests run from a copy of it with its own identifier. The camera and microphone tests need Guest House's own signature: quit Guest House for those."
     APP="$AVM_COPY"
@@ -232,6 +247,63 @@ if [ $LIST = 1 ]; then
     exit 0
 fi
 
+# 2026-12-09, tenth audit #6.16: one run of the tests at a time from one
+# Guest House. Two with the same --app took each other's test Guest House
+# for a leftover: wait_for_quiet in one stopped the other's test after 60
+# seconds. The lock is a folder in the cache named after the app's path,
+# holding this run's process number; one left by a run that was cut off is
+# taken over. Tools/run-tests-parallel.sh is not held up: each of its
+# groups that run side by side has an app of its own.
+LOCK="$CACHE/tests-$(printf '%s' "$BIN" | shasum | cut -c1-12).lock"
+if ! mkdir "$LOCK" 2>/dev/null; then
+    other="$(cat "$LOCK/pid" 2>/dev/null)"
+    if [ -z "$other" ]; then sleep 2; other="$(cat "$LOCK/pid" 2>/dev/null)"; fi
+    # 2026-12-09, review of the tenth audit's fixes: the lock is held only
+    # while its process number belongs to a run of this script. It was
+    # asked only whether a process of that number exists (kill -0), and
+    # after a run that was cut off, or a restart of the Mac, the number can
+    # belong to anything of yours: every run was then refused, with no word
+    # on how to get out. ps prints that process's command line, or nothing
+    # when there is no such process; a number that isn't one is stale too.
+    case "$other" in
+        ''|*[!0-9]*) other_command="" ;;
+        *) other_command="$(ps -p "$other" -o command= 2>/dev/null || true)" ;;
+    esac
+    case "$other_command" in
+        *run-all-tests*)
+            echo "Another run of the tests is using this Guest House (process $other). Nothing was run."
+            echo "Next: wait for it to finish, or pass --app with another copy of Guest House. If no other run is going, delete the lock folder $LOCK and run this again."
+            exit 1
+            ;;
+    esac
+    rm -f "$LOCK/pid"
+    mkdir -p "$LOCK" || { echo "Could not make $LOCK. Nothing was run."; exit 1; }
+fi
+echo $$ > "$LOCK/pid"
+LOCKED=1
+# And no test Guest House this run did not start: wait_for_quiet below
+# stops whatever matches, and may stop only this run's own.
+if pgrep -f "$TEST_AVM" >/dev/null 2>&1; then
+    echo "A Guest House test is already running from this app, and this run did not start it. Nothing was run."
+    echo "Next: wait for that test to end, then run this again."
+    exit 1
+fi
+
+# True when a QEMU is running from the machine's folder and stays for ten
+# seconds (2026-12-09, tenth audit #6.16). Asked before each test, when
+# nothing of this run's is running: such a QEMU is someone else's (an
+# install test using --reuse, a machine open in a build copy). The test
+# would fail on the locked disk, and the clean-up after it would then stop
+# that QEMU, which this run did not start.
+machine_in_use() {
+    local i
+    for i in 1 2 3 4 5; do
+        pgrep -f "qemu-system.*$1" >/dev/null 2>&1 || return 1
+        sleep 2
+    done
+    return 0
+}
+
 echo "Guest House tests"
 echo "   app: $APP"
 echo "   Windows: ${WINDOWS:-none}"
@@ -267,6 +339,18 @@ run_one() {
             fi
             if [ "$needs" = debian2 ] && { [ -z "$DEBIAN2" ] || [ ! -d "$DEBIAN2" ]; }; then
                 RESULTS+=("$name|SKIPPED|0|no second Debian machine"); return
+            fi
+            # Not run, and a failure, not a skip: the suite must not pass
+            # with a machine's tests left out because it was busy.
+            local busy=""
+            if machine_in_use "$folder"; then busy="$folder"
+            elif [ "$needs" = debian2 ] && machine_in_use "$DEBIAN2"; then busy="$DEBIAN2"
+            fi
+            if [ -n "$busy" ]; then
+                printf '%s… FAILED (not run)\n' "$name"
+                FAILED=$((FAILED + 1))
+                RESULTS+=("$name|FAILED|0|not run: a QEMU this run did not start is running from $(basename "$busy"). Wait for it or stop it, then run again")
+                return
             fi
             ;;
     esac

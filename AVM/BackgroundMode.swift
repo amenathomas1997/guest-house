@@ -246,14 +246,15 @@ final class BackgroundMode: ObservableObject {
             if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
         } catch {
             AVMLog.write("Guest House: open at login \(on ? "on" : "off") failed: \(error.localizedDescription)")
-            Announcer.shared.announce("Guest House couldn't change Open at Login. Reason: \(error.localizedDescription)", tone: .failure)
+            // 2026-12-09, WCAG audit W6 (3.2.4): the setting by the name on its checkbox, and what to do next.
+            Announcer.shared.announce("Guest House couldn't change Open Guest House when you log in. Reason: \(error.localizedDescription)\(error.localizedDescription.hasSuffix(".") ? "" : ".") Next: turn Guest House on or off yourself in System Settings, under General, then Login Items and Extensions.", tone: .failure)
         }
         refreshLoginStatus()
         AVMLog.write("Guest House: open at login \(on ? "on" : "off") asked; macOS says \(Self.loginStatusName(SMAppService.mainApp.status))")
         // Only the approval is spoken: VoiceOver says the checkbox, and an
         // announcement over it hid the state (2026-10-28, see setAutoStart).
         if on && loginNeedsApproval {
-            Announcer.shared.announce("macOS needs your OK. In Login Items in System Settings, turn on Guest House.", tone: .info)
+            Announcer.shared.announce("macOS needs your OK. In System Settings, under General, then Login Items and Extensions, turn on Guest House.", tone: .info)
             SMAppService.openSystemSettingsLoginItems()
         }
     }
@@ -390,6 +391,31 @@ struct BackgroundMenu: View {
     }
 }
 
+// MARK: - Virtual Machine > Windows Apps in the Dock
+
+/// Keep in Dock and Applications, and Remove from Dock and Applications,
+/// for each Windows app that is open or kept, in Guest House's own menu bar
+/// (2026-12-09, tenth audit #3.4; see WindowsApps.MenuApp). Reached with the
+/// keyboard while the app is open in Windows: Control-Command-Escape back
+/// to the Mac, then the Virtual Machine menu.
+struct WindowsAppsInDockMenu: View {
+    @ObservedObject private var apps = WindowsApps.shared
+
+    var body: some View {
+        Menu("Windows Apps in the Dock") {
+            if apps.appsForMenu.isEmpty {
+                Button("No Windows App Is Open") { }
+                    .disabled(true)
+            }
+            ForEach(apps.appsForMenu) { app in
+                Button(app.kept ? "Remove \(app.title) from Dock and Applications" : "Keep \(app.title) in Dock and Applications") {
+                    WindowsApps.shared.toggleKept(app)
+                }
+            }
+        }
+    }
+}
+
 // MARK: - Background and Startup settings
 
 /// Startup and Background in Guest House's Settings (AppPreferencesView). It was a
@@ -409,14 +435,15 @@ struct BackgroundSettingsControls: View {
                 get: { background.opensAtLogin },
                 set: { background.setOpensAtLogin($0) }))
             if background.loginNeedsApproval {
-                Text("Waiting for your OK: in System Settings, General, Login Items, turn on Guest House.")
+                Text("Waiting for your OK: in System Settings, under General, then Login Items and Extensions, turn on Guest House.")
+                    .font(TextSize.font(.body))
                     .fixedSize(horizontal: false, vertical: true)
             }
 
             Toggle("Run in the background with a keyboard for Windows", isOn: $background.runInBackground)
                 .accessibilityHint("While a machine with a keyboard for Windows runs, Guest House leaves Command Tab and the Dock when you switch away")
             Text("While a machine with a keyboard for Windows is running, switching away from Guest House takes it out of Command-Tab and the Dock. Your keyboard for Windows still types into Windows, and your Mac's keyboard stays with your Mac. To bring Guest House back, use its item in the menu bar, or open Guest House again. Choose the keyboard in the machine's Settings.")
-                .font(.callout)
+                .font(TextSize.font(.callout))
                 .fixedSize(horizontal: false, vertical: true)
 
             Toggle("Show machines on the second monitor", isOn: $background.useSecondDisplay)
@@ -424,11 +451,12 @@ struct BackgroundSettingsControls: View {
             Text(BackgroundMode.secondDisplay == nil
                  ? "Only one monitor is connected now. With a second one, a machine's window opens there, and stays there while Guest House is in the background, for someone to watch. To choose a monitor for one machine, use Monitor in its Settings."
                  : "A machine's window opens on the second monitor, and stays there while Guest House is in the background, for someone to watch. To choose a monitor for one machine, use Monitor in its Settings.")
-                .font(.callout)
+                .font(TextSize.font(.callout))
                 .fixedSize(horizontal: false, vertical: true)
 
             Text(autoStartName.map { "\($0) starts when Guest House opens. To change it, use Start When Guest House Opens in a machine's row." }
                  ?? "No machine starts when Guest House opens. To choose one, use Start When Guest House Opens in its row, while it's shut down.")
+                .font(TextSize.font(.body))
                 .fixedSize(horizontal: false, vertical: true)
         }
         .onAppear { background.refreshLoginStatus() }

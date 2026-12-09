@@ -555,13 +555,39 @@ enum KeyEventLogging {
 struct VMView: View {
     let session: VMSession
     @EnvironmentObject var focusLock: FocusLockManager
+    /// For the machine's name as it is now (MachineWindow.buildScreen gives it).
+    @EnvironmentObject var vmStore: VMStore
+    /// "Hide this bar while the keyboard is in the machine" (2026-12-09,
+    /// WCAG audit F16): the bar covers the bottom of the machine's screen,
+    /// and could not be put away. Remembered, for every machine.
+    @AppStorage(VMView.barHiddenKey) private var barHidden = false
+    static let barHiddenKey = "MachineBarHiddenInMachine"
+
+    /// The width of the frame drawn over the screen's outer edge
+    /// (keyboardBorder): 4 points in all, a 2-point white line with a
+    /// point of black each side.
+    private static let borderWidth: CGFloat = 4
 
     var body: some View {
         ZStack {
             SPICEDisplayView(spiceSocketPath: session.spiceSocketPath,
                              focusLock: focusLock,
                              machineID: session.configuration.id,
-                             manager: session.manager)
+                             manager: session.manager,
+                             screenName: machineName,
+                             guestName: guest)
+                // 2026-12-09, WCAG audit F8 (2.4.7): a frame that shows the
+                // keyboard is in this machine.
+                // 2026-12-09, review of the WCAG fixes: drawn OVER the
+                // screen's outer 4 points, and only while the keyboard is
+                // in. It had 6 points of room of its own, always: the
+                // screen was then 12 points smaller each way in the same
+                // window, and windows' frames are saved per machine, so
+                // every existing machine's picture was scaled by a little
+                // under a whole number (softer text), or its guest was
+                // asked for a new resolution. The screen is the size and
+                // scale it always was; the frame covers its edge instead.
+                .overlay(keyboardBorder)
                 .ignoresSafeArea()
             VStack {
                 Spacer()
@@ -610,19 +636,105 @@ struct VMView: View {
     /// "Windows" or "Ubuntu".
     private var guest: String { session.configuration.guestOS.displayName }
 
+    /// The machine's name as it is in the list now.
+    private var machineName: String {
+        vmStore.configurations.first { $0.id == session.configuration.id }?.name ?? session.configuration.name
+    }
+
+    /// The keyboard is in this machine.
+    private var hasKeyboard: Bool { focusLock.holdsKeyboard(for: session.configuration.id) }
+
+    /// The machine's trackpad and mouse are turned off in its Settings.
+    private var pointerOff: Bool {
+        vmStore.configurations.first { $0.id == session.configuration.id }?.trackpadAndMouseOff == true
+    }
+
+    /// This machine has the pointer: the keyboard is in it, and its
+    /// trackpad and mouse are not turned off. The pointer is then held at
+    /// the middle of the screen, hidden, and every click is the machine's.
+    private var hasPointer: Bool { hasKeyboard && !pointerOff }
+
+    /// The pointer's way out (SPICECoordinator.notePushAtTop) works for
+    /// this machine: not with its trackpad and mouse turned off, nor with
+    /// the way out turned off, nor while it draws with 3D graphics
+    /// (2026-12-09, review of the WCAG fixes: see notePushAtTop).
+    private var pointerLeaves: Bool {
+        !pointerOff && !session.manager.drawsOnGPU
+            && !UserDefaults.standard.bool(forKey: SPICECoordinator.pointerWayOutOffKey)
+    }
+
+    /// A frame round the screen while the keyboard is in this machine
+    /// (2026-12-09, WCAG audit F8, criterion 2.4.7): nothing in the window
+    /// showed where typing would go. A white line between two black ones,
+    /// so it stands out from any picture on the machine's screen and from
+    /// the window in light or dark, and is there or not: never a colour
+    /// alone. Not for VoiceOver, which is told by the bar's words, the
+    /// list's Status column and the two notes. Over the outer 4 points of
+    /// the screen, which keeps its size (2026-12-09, review of the WCAG
+    /// fixes: see body). It takes no clicks.
+    @ViewBuilder
+    private var keyboardBorder: some View {
+        if hasKeyboard {
+            ZStack {
+                Rectangle().strokeBorder(Color.black, lineWidth: Self.borderWidth)
+                Rectangle().inset(by: 1).strokeBorder(Color.white, lineWidth: 2)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    /// Where the keyboard is, in words (2026-12-09, WCAG audit F8): they
+    /// were the same with it in the machine or on the Mac. Shown with the
+    /// keys' names hyphenated; said (spoken: true) with spaces, which a
+    /// synthesizer reads right.
+    private func keyboardLine(spoken: Bool) -> String {
+        let leave = spoken ? "Control Command Escape" : "Control-Command-Escape"
+        let enter = spoken ? "Command Shift E" : "Command-Shift-E"
+        guard hasKeyboard else {
+            // In another machine: this window is not where it is.
+            if focusLock.isLocked {
+                return "Your keyboard is in another virtual machine. \(leave) returns to the Mac."
+            }
+            return "Your keyboard is on the Mac. To go into \(machineName), press \(enter) or use the Enter \(machineName) button."
+        }
+        return "Your keyboard is in \(machineName). \(leave) returns to the Mac."
+            // 2026-12-09, review of the WCAG fixes: "pushing ... and
+            // keeping on pushing", not "holding": a pointer held still
+            // sends nothing, so only a push that goes on is felt.
+            + (pointerLeaves ? " So does pushing the pointer against the top edge of \(machineName)'s screen and keeping on pushing for a moment." : "")
+    }
+
     private var accessibilityOverlay: some View {
-        VStack(spacing: 12) {
-            Text("\(guest) is running. Press Control Command Escape to return to Mac.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        // Hidden only while the keyboard is in the machine, so it is back,
+        // with its checkbox, whenever the keyboard is on the Mac. Hidden
+        // from the eye and the pointer alone: VoiceOver still reaches
+        // every button, and Control-Command-Escape is as it was.
+        let hidden = barHidden && hasKeyboard
+        return VStack(spacing: 12) {
+            // 2026-12-09, WCAG audit F1 (1.4.3, 1.4.6): callout size in the
+            // text's own colour, on the window's own solid background (see
+            // below); it was small and grey on a see-through one.
+            Text(keyboardLine(spoken: false))
+                .font(TextSize.font(.callout))
                 .multilineTextAlignment(.center)
-                .accessibilityLabel("\(guest) is running. Press Control Command Escape to return to Mac.")
-            HStack(spacing: 16) {
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel(keyboardLine(spoken: true))
+            // They wrap at a larger text size (F10).
+            FlowLayout(spacing: 16, lineSpacing: 8) {
+                if !hasKeyboard {
+                    // 2026-12-09, WCAG audit F16 (2.5.6): a way in for the
+                    // pointer, in this window; Enter was in the list only.
+                    Button("Enter \(machineName)") {
+                        MachineSessions.shared.enter(session.configuration.id)
+                    }
+                    .accessibilityHint("Sends your keyboard and pointer into \(machineName). Command Shift E.")
+                }
                 Button("Return to Mac") {
                     focusLock.unlock()
                 }
                 .keyboardShortcut(.escape, modifiers: [.control, .command])
-                .accessibilityHint("Unlocks focus and returns keyboard control to macOS")
+                .accessibilityHint("Returns your keyboard and pointer to the Mac. Control Command Escape.")
                 // Same shutdown as the dashboard's Stop (2026-10-25, code
                 // audit). This used stop(), which does nothing while paused,
                 // and dropped every failure, so the user heard only "Mac
@@ -637,19 +749,23 @@ struct VMView: View {
                     }
                     .accessibilityHint("Keeps \(guest) as it is, open apps and all, and stops it. The next Start carries on from there in seconds.")
                 }
-                Button("Stop \(guest)") {
+                // 2026-12-09, WCAG audit A1 and words 6 (3.2.4): "Shut
+                // Down", as in the list and the menu; it was "Stop Windows"
+                // here, for the same thing.
+                Button("Shut Down") {
                     focusLock.unlock()
                     Task {
                         do {
                             try await session.stopGracefully()
                         } catch {
                             Announcer.shared.announce(
-                                "\(guest) could not be shut down. Reason: \(error.localizedDescription) Next: try Stop again, or use Force Stop.",
+                                "\(guest) could not be shut down. Reason: \(error.localizedDescription) Next: try Shut Down again, or use Force Stop.",
                                 tone: .failure
                             )
                         }
                     }
                 }
+                .accessibilityLabel("Shut Down \(machineName)")
                 .accessibilityHint("Shuts down the \(guest) virtual machine")
                 Button("Force Stop") {
                     // Asks first, as on the dashboard: a VoiceOver press can
@@ -659,12 +775,31 @@ struct VMView: View {
                         focusLock.unlock()
                     }
                 }
-                .accessibilityHint("Asks first. Immediately kills the virtual machine. Use only if Stop is unresponsive.")
+                .accessibilityHint("Asks first. Turns the virtual machine off at once, without shutting down. Use it only if Shut Down does not work.")
             }
+            // 2026-12-09, WCAG audit F16: the bar can be put away.
+            Toggle("Hide this bar while the keyboard is in the machine", isOn: $barHidden)
+                .accessibilityHint("When on, this bar is not shown over the machine's screen while your keyboard is in it, and VoiceOver still reaches its buttons. It shows again whenever your keyboard is on the Mac.")
         }
         .padding(16)
-        .background(.regularMaterial)
+        .frame(maxWidth: 760)
+        // Solid, with a line round it (F1): 7 to 1 for the words whatever
+        // is on the machine's screen behind.
+        .background(Color(nsColor: .windowBackgroundColor))
         .cornerRadius(12)
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(Color.primary, lineWidth: 1))
+        // Next to nothing, not nothing: a view at no opacity at all may be
+        // left out of what VoiceOver is given, and the way out must stay.
+        .opacity(hidden ? 0.02 : 1)
+        // 2026-12-09, review of the WCAG fixes: no clicks either while
+        // this machine has the pointer, shown or hidden. The pointer is
+        // then held, unseen, at the middle of the screen, and at a large
+        // text size in a small window the bar is tall enough to reach
+        // there: a click meant for the machine pressed the bar. Nobody
+        // can aim at the bar with a pointer that is hidden and held, so
+        // nothing is lost; VoiceOver presses its buttons without the
+        // pointer, as before.
+        .allowsHitTesting(!hidden && !hasPointer)
     }
 }
 
@@ -675,6 +810,9 @@ struct SPICEDisplayView: NSViewRepresentable {
     /// The machine this screen is for (2026-10-27, several at once).
     let machineID: UUID
     let manager: VMManager
+    /// The machine's name, and "Windows" or "Ubuntu", for VoiceOver.
+    var screenName = "Virtual machine"
+    var guestName = "the machine"
 
     func makeCoordinator() -> SPICECoordinator {
         SPICECoordinator(focusLock: focusLock, machineID: machineID, manager: manager)
@@ -689,10 +827,25 @@ struct SPICEDisplayView: NSViewRepresentable {
         mtkView.enableSetNeedsDisplay = false
         mtkView.coordinator = context.coordinator
         context.coordinator.attach(mtkView: mtkView, socketPath: spiceSocketPath)
+        describe(mtkView)
         return mtkView
     }
 
-    func updateNSView(_ nsView: SPICEKeyCaptureView, context: Context) {}
+    func updateNSView(_ nsView: SPICEKeyCaptureView, context: Context) {
+        // A renamed machine's screen by its new name.
+        if nsView.accessibilityLabel() != "\(screenName) screen" { describe(nsView) }
+    }
+
+    /// The screen named for VoiceOver (2026-12-09, WCAG audit F17,
+    /// criterion 1.1.1), as the macOS machine's is (MacGuest.swift): it was
+    /// a picture with no name, role or help. Its accessibility alone: what
+    /// takes the keys, and which, is untouched.
+    private func describe(_ view: SPICEKeyCaptureView) {
+        view.setAccessibilityElement(true)
+        view.setAccessibilityRole(.group)
+        view.setAccessibilityLabel("\(screenName) screen")
+        view.setAccessibilityHelp("\(guestName)'s screen. When it has the keyboard, keys go to \(guestName); Control Command Escape returns to your Mac. Command Shift O reads the screen aloud.")
+    }
 
     static func dismantleNSView(_ nsView: SPICEKeyCaptureView, coordinator: SPICECoordinator) {
         coordinator.disconnect()
@@ -1349,6 +1502,76 @@ final class SPICECoordinator: NSObject, CSConnectionDelegate {
     private var pointerOff = false
     private var pointerSetting: AnyCancellable?
 
+    // POINTER WAY OUT (2026-12-09, WCAG audit F16, criterion 2.5.6). With
+    // the keyboard in a machine the pointer is held and hidden, so
+    // Control-Command-Escape, three keys at once, was the only way back to
+    // the Mac. Now pushing the pointer against the TOP EDGE of the
+    // machine's screen, and keeping on pushing, does the same (a pointer
+    // held still sends no moves, so a push that goes on is all that can
+    // be felt; the words say "push", not "hold"): for a second and a
+    // half the pointer
+    // must be at the top and still pushed upward, by 80 points or more in
+    // all, more up than sideways, with no button held and no pause longer
+    // than half a second. A flick to the top to reach a title bar or a tab
+    // is over in a fraction of that, sliding along the top goes sideways,
+    // and a drag holds a button, so none of them leaves. The machine sees
+    // nothing new: the pointer is at its top edge, where the push put it.
+    // Not while the machine's trackpad and mouse are off (handleMouseMove
+    // returns before this). MAIN-THREAD-ONLY, like the rest of the pointer
+    // state. Off altogether with the default named here set to true.
+    // 2026-12-09, review of the WCAG fixes: nor in two cases where the
+    // push says nothing about leaving. (1) The machine draws with 3D
+    // graphics (VMManager.drawsOnGPU): a game scrolls its map while the
+    // pointer is kept at the top edge, or turns the view for as long as
+    // the mouse is pushed up, and either put the player out on the Mac
+    // in the middle of it. (2) SPICE has the pointer in server (relative)
+    // mode: the positions sent are ignored then (warnIfRelativeCursorMode),
+    // so the machine's pointer is not where syntheticGuestPoint has it and
+    // "at the top" is not known.
+    static let pointerWayOutOffKey = "PointerWayOutOff"
+    private static let topPushSeconds: TimeInterval = 1.5
+    private static let topPushPoints: CGFloat = 80
+    /// When this push began and was last felt, in seconds since the Mac
+    /// started; 0 for no push.
+    private var topPushStart: TimeInterval = 0
+    private var topPushLast: TimeInterval = 0
+    private var topPushUp: CGFloat = 0
+    private var topPushSide: CGFloat = 0
+
+    /// One confined move: `atTop` when the pointer is at the top of the
+    /// machine's screen after it and was not moved down. Returns to the
+    /// Mac when the push has lasted (see above).
+    private func notePushAtTop(deltaX: CGFloat, deltaY: CGFloat, atTop: Bool) {
+        guard atTop, deltaY <= 0, pressedMouseButtons.isEmpty else {
+            topPushStart = 0
+            return
+        }
+        // Not with 3D graphics on, nor in server cursor mode (see above).
+        guard manager?.drawsOnGPU != true, input?.serverModeCursor != true else {
+            topPushStart = 0
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        if topPushStart == 0 || now - topPushLast > 0.5 {
+            topPushStart = now
+            topPushUp = 0
+            topPushSide = 0
+        }
+        topPushLast = now
+        topPushUp += -deltaY
+        topPushSide += abs(deltaX)
+        guard now - topPushStart >= Self.topPushSeconds,
+              topPushUp >= Self.topPushPoints, topPushSide <= topPushUp else { return }
+        topPushStart = 0
+        guard !UserDefaults.standard.bool(forKey: Self.pointerWayOutOffKey) else { return }
+        let name = Announcer.keyboardIn ?? "the machine"
+        avmPublicLog("pointer way out — pushed against the top edge and kept pushing; returning to the Mac.")
+        // Says "Entering Mac", with its two notes, as Control-Command-Escape does.
+        focusLock.unlock()
+        // And why, for someone whose hand only rested on the trackpad.
+        Announcer.shared.announce("The pointer was pushed against the top edge of \(name)'s screen and kept pushing for a moment, which returns to the Mac. To go back into \(name), press Command Shift E.", tone: .info)
+    }
+
     // MARK: Setup
     func attach(mtkView: MTKView, socketPath: String) {
         self.mtkView = mtkView
@@ -1683,27 +1906,28 @@ final class SPICECoordinator: NSObject, CSConnectionDelegate {
             NSLog("Guest House: combo key vk=\(vk) -> scancode=0x\(String(scancode, radix: 16)) tap (press+release)")
         }
         // COMMAND-OPTION AS CONTROL-ALT, WITH VOICEOVER ON (2026-11-16): see
-        // ControlAltStandIn. The Windows key the machine has down is let go
-        // inside the sequence, and stays up until Command is pressed again.
+        // ControlAltStandIn. Each Windows key the machine has down is let go
+        // inside the sequence, and stays up until that Command is pressed again.
         if ControlAltStandIn.applies(modifiers: event.modifierFlags, voiceOverOn: NSWorkspace.shared.isVoiceOverEnabled) {
-            for step in ControlAltStandIn.steps(key: code, windowsKeyDown: windowsKeyDownInGuest) {
+            for step in ControlAltStandIn.steps(key: code, windowsKeysDown: windowsKeysDownInGuest) {
                 input.send(step.press ? .press : .release, code: step.code)
             }
-            if windowsKeyDownInGuest != nil {
-                windowsKeyDownInGuest = nil
-                windowsKeyLetGoForControlAlt = true
-            }
+            windowsKeysLetGoForControlAlt.formUnion(windowsKeysDownInGuest)
+            windowsKeysDownInGuest.removeAll()
             return
         }
         input.send(.press, code: code)
         input.send(.release, code: code)
     }
 
-    /// The Windows key (Command) as the machine has it: its code while down.
-    private var windowsKeyDownInGuest: Int32?
-    /// True once ControlAltStandIn has let it go while Command is still held
-    /// on the Mac: its release, when Command comes up, isn't sent again.
-    private var windowsKeyLetGoForControlAlt = false
+    /// The Windows keys (left and right Command) as the machine has them:
+    /// the code of each one that is down, in the order pressed (2026-12-09,
+    /// tenth audit #5.8: one value for both, the second Command pressed
+    /// overwrote the first, and the first was left down in the machine).
+    private var windowsKeysDownInGuest: [Int32] = []
+    /// Those ControlAltStandIn has let go while their Command is still held
+    /// on the Mac: each one's release, when it comes up, isn't sent again.
+    private var windowsKeysLetGoForControlAlt: Set<Int32> = []
 
     /// Presses that reached handleKey, for --test-control-keys.
     nonisolated(unsafe) static var pressesSeenForTest = 0
@@ -1875,16 +2099,18 @@ final class SPICECoordinator: NSObject, CSConnectionDelegate {
             // The Windows key's own state (2026-11-16, ControlAltStandIn):
             // let go already inside a Command-Option sequence, its release
             // isn't sent a second time.
+            // Each Command by its own code (2026-12-09, tenth audit #5.8).
             if vk == kVK_Command || vk == kVK_RightCommand {
+                let windowsKey = Int32(scancode)
                 if isDown {
-                    windowsKeyDownInGuest = Int32(scancode)
-                    windowsKeyLetGoForControlAlt = false
-                    input.send(.press, code: Int32(scancode))
-                } else if windowsKeyLetGoForControlAlt {
-                    windowsKeyLetGoForControlAlt = false
+                    windowsKeysLetGoForControlAlt.remove(windowsKey)
+                    if !windowsKeysDownInGuest.contains(windowsKey) { windowsKeysDownInGuest.append(windowsKey) }
+                    input.send(.press, code: windowsKey)
+                } else if windowsKeysLetGoForControlAlt.remove(windowsKey) != nil {
+                    // Let go already, inside the sequence.
                 } else {
-                    windowsKeyDownInGuest = nil
-                    input.send(.release, code: Int32(scancode))
+                    windowsKeysDownInGuest.removeAll { $0 == windowsKey }
+                    input.send(.release, code: windowsKey)
                 }
             } else {
                 input.send(isDown ? .press : .release, code: Int32(scancode))
@@ -2077,9 +2303,13 @@ final class SPICECoordinator: NSObject, CSConnectionDelegate {
             let backingScale = mtkView.window?.backingScaleFactor ?? 1
             var p = syntheticGuestPoint ?? CGPoint(x: guest.width / 2, y: guest.height / 2)
             p.x = min(max(p.x + event.deltaX * backingScale / scale, 0), guest.width - 1)
-            p.y = min(max(p.y + event.deltaY * backingScale / scale, 0), guest.height - 1)
+            // Where the move would put it, kept: at or past the top is a
+            // push against the top edge (POINTER WAY OUT, above).
+            let wantedY = p.y + event.deltaY * backingScale / scale
+            p.y = min(max(wantedY, 0), guest.height - 1)
             syntheticGuestPoint = p
             input.sendMousePosition(pressedMouseButtons, absolutePoint: p)
+            notePushAtTop(deltaX: event.deltaX, deltaY: event.deltaY, atTop: wantedY <= 0)
             return
         }
         guard let guestPoint = viewPointToGuestPoint(event.locationInWindow) else { return }

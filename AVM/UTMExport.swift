@@ -291,6 +291,17 @@ enum UTMExport {
                 }
             }
             try job.settings.write(to: partial.appendingPathComponent("config.plist"), options: .atomic)
+            // 2026-12-09, tenth audit #2.4: the disks, the firmware's
+            // variables and the TPM's state are for the user alone, as they
+            // are in Guest House's own folder. qemu-img made them readable
+            // by every account on the Mac, and in a folder others can enter
+            // a copied disk and TPM state together unlock an encrypted
+            // Windows without its recovery key. UTM runs as the same user,
+            // so it reads them as before. Not fatal where the volume keeps
+            // no permissions (exFAT).
+            for name in (try? fm.contentsOfDirectory(atPath: data.path)) ?? [] {
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: data.appendingPathComponent(name).path)
+            }
             // UTM runs as the same user, from its own sandbox, once the user
             // has opened the package: readable folders, as UTM makes its own.
             try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: data.path)
@@ -332,7 +343,11 @@ enum UTMExport {
         output.fileHandleForReading.readabilityHandler = nil
         guard process.terminationStatus == 0 else {
             let detail = String(decoding: said, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            throw MachineArchiveError("\(source.lastPathComponent) couldn't be copied. qemu-img said: \(detail.isEmpty ? "exit \(process.terminationStatus)" : detail)")
+            // qemu-img's own words to the log (2026-12-09, WCAG audit W4, 3.3.1).
+            AVMLog.write("Guest House: UTM export — qemu-img convert of \(source.lastPathComponent) failed (status \(process.terminationStatus)): \(detail)")
+            throw MachineArchiveError(detail.lowercased().contains("no space left")
+                ? "The machine's disk couldn't be copied: the drive is full."
+                : "The machine's disk couldn't be copied. Details are in the diagnostic log.")
         }
     }
 
@@ -364,6 +379,10 @@ enum UTMExport {
         // Out of the folder.
         let reader = try startSwtpm(swtpm, state: "dir=\(source.path)", socket: work.appendingPathComponent("in.sock"))
         defer { reader.process.terminate() }
+        // 2026-12-09, tenth audit #5.13: closed when a step throws too. Each
+        // failed export left one socket open for as long as Guest House ran.
+        var readerOpen = true
+        defer { if readerOpen { close(reader.descriptor) } }
         var blob = try stateBlob(reader.descriptor)
         if blob == nil {
             // swtpm 0.9 hands it over only once the TPM is initialized, which
@@ -372,6 +391,7 @@ enum UTMExport {
             blob = try stateBlob(reader.descriptor)
         }
         close(reader.descriptor)
+        readerOpen = false
         guard let blob, !blob.isEmpty else { throw MachineArchiveError("swtpm gave no TPM state.") }
 
         // Into UTM's file, which swtpm wants to exist.
@@ -379,11 +399,14 @@ enum UTMExport {
         fm.createFile(atPath: file.path, contents: nil)
         let writer = try startSwtpm(swtpm, state: "backend-uri=file://\(file.path)", socket: work.appendingPathComponent("out.sock"))
         defer { writer.process.terminate() }
+        var writerOpen = true
+        defer { if writerOpen { close(writer.descriptor) } }
         try command(writer.descriptor, Control.setStateBlob, body: be(0) + be(Control.permanent) + be(UInt32(blob.count)) + blob, what: "writing the TPM state")
         // Read back by the TPM itself: a state it can't load is refused here,
         // not at the machine's first start in UTM.
         try command(writer.descriptor, Control.initialize, body: be(0), what: "loading the TPM state back")
         close(writer.descriptor)
+        writerOpen = false
         writer.process.terminate()
         writer.process.waitUntilExit()
         guard allocated(file) > 0 || ((try? fm.attributesOfItem(atPath: file.path))?[.size] as? NSNumber)?.intValue ?? 0 > 0 else {
@@ -391,7 +414,8 @@ enum UTMExport {
         }
         try? fm.removeItem(at: destination)
         try fm.copyItem(at: file, to: destination)
-        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: destination.path)
+        // 2026-12-09, tenth audit #2.4: the user's alone (see writePackage).
+        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
     }
 
     nonisolated private static func be(_ value: UInt32) -> Data {

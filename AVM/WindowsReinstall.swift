@@ -26,7 +26,31 @@ nonisolated enum WindowsReinstallError: LocalizedError, Sendable {
     var errorDescription: String? {
         switch self {
         case .installerMissing(let path):
-            return "The Windows installer this machine was made from isn't at \((path as NSString).abbreviatingWithTildeInPath) any more. Next: put it back there, then reinstall."
+            // 2026-12-09, WCAG audit W9 (3.1.6): the folder by its name and the
+            // file's name last, not one path of slashes read as a single word.
+            // 2026-12-09, review of the tenth audit's fixes: which drive
+            // too, and words for a path with no folder or none at all. A
+            // folder's name alone, "Windows" say, didn't tell where to put
+            // the file back, and with no path recorded this read "isn't in
+            // its folder, , any more… Its file name is .". The whole path
+            // goes to the log where this is thrown (prepare).
+            let file = (path as NSString).lastPathComponent
+            guard !file.isEmpty, file != "/" else {
+                return "Guest House has no record of the Windows installer this machine was made from, so it can't install Windows again. Next: make a new Windows virtual machine."
+            }
+            let parts = (path as NSString).deletingLastPathComponent.split(separator: "/").map(String.init)
+            // "/Volumes/Archive/…": on a drive of that name.
+            let drive = parts.count >= 2 && parts[0] == "Volumes" ? parts[1] : nil
+            // Straight on the drive: no folder to name.
+            let folder: String? = drive != nil && parts.count == 2 ? nil : parts.last
+            let place: String
+            switch (folder, drive) {
+            case (let folder?, let drive?): place = "isn't in its folder, \(folder), on the drive \(drive), any more"
+            case (let folder?, nil): place = "isn't in its folder, \(folder), any more"
+            case (nil, let drive?): place = "isn't on the drive \(drive) any more"
+            case (nil, nil): place = "isn't where it was any more"
+            }
+            return "The Windows installer this machine was made from \(place). Next: put it back there, then reinstall. Its file name is \(file)."
         case .passwordNeeded:
             return "Guest House needs the Windows account's password again to reinstall."
         case .failed(let detail):
@@ -61,6 +85,11 @@ enum WindowsReinstall {
         defer { preparing.remove(configuration.id) }
         let fm = FileManager.default
         guard let iso = configuration.installISOPath, !iso.isEmpty, fm.fileExists(atPath: iso) else {
+            // 2026-12-09, review of the tenth audit's fixes: the whole
+            // path, in the log. The error's words name only the folder,
+            // the drive and the file, and nothing else recorded it.
+            let recorded = configuration.installISOPath ?? ""
+            AVMLog.write("Guest House: Reinstall — the Windows installer for '\(configuration.name)' isn't there: \(recorded.isEmpty ? "(no path recorded)" : recorded)")
             throw WindowsReinstallError.installerMissing(configuration.installISOPath ?? "")
         }
         let dir = try configuration.directoryURL()

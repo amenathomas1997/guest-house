@@ -56,7 +56,7 @@ extension VMManager {
             try? await Task.sleep(for: .seconds(5))
         }
         guard answered else {
-            Announcer.shared.announce("\(machine)'s 3D graphics driver couldn't be installed: its guest agent isn't answering. Next: restart \(machine) to try again.", tone: .failure)
+            Announcer.shared.announce("\(machine)'s 3D graphics driver couldn't be installed: Guest House's agent in it isn't answering. Next: restart \(machine) to try again.", tone: .failure)
             return
         }
         let devices = (try? await agentRun("pnputil.exe", ["/enum-devices", "/class", "Display"], limit: .seconds(60))) ?? ""
@@ -78,7 +78,7 @@ extension VMManager {
                     // Logged, bounded, not spoken (2026-11-10, fourth audit of
                     // 2026-11-09 #21): the guest's words, said after "Reason:".
                     AVMLog.write("Guest House: Windows 3D — pnputil said: \(out.trimmingCharacters(in: .whitespacesAndNewlines).prefix(500))")
-                    throw AVMError.qmpCommandFailed("Windows' driver installer didn't install it; its words are in Guest House's log.")
+                    throw AVMError.qmpCommandFailed("Windows' driver installer didn't install it. Details are in the diagnostic log.")
                 }
                 AVMLog.write("Guest House: Windows 3D — driver installed in \(machine)")
                 Announcer.shared.announce("\(machine)'s 3D graphics driver is installed. Next: restart \(machine) to use it. The first restart can take several minutes.", tone: .success)
@@ -89,6 +89,6 @@ extension VMManager {
                 try? await Task.sleep(for: .seconds(30))
             }
         }
-        Announcer.shared.announce("\(machine)'s 3D graphics driver couldn't be installed. Reason: \(lastError?.localizedDescription ?? "unknown") Next: turn 3D Graphics off in its Settings, or try starting it again.", tone: .failure)
+        Announcer.shared.announce("\(machine)'s 3D graphics driver couldn't be installed. Reason: \(lastError?.localizedDescription ?? "Guest House couldn't tell why.") Next: turn 3D Graphics off in its Settings, or try starting it again.", tone: .failure)
     }
 }

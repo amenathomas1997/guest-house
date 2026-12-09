@@ -76,12 +76,12 @@ struct USBDevicePickerView: View {
         VStack(alignment: .leading, spacing: 16) {
 
             Text(mode == .attach && machine != nil ? "\(mode.title) to \(machine!.machineName)" : mode.title)
-                .font(.title2)
+                .font(TextSize.font(.title2))
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityHeading(.h1)
 
             Text(mode.instruction)
-                .font(.body)
+                .font(TextSize.font(.body))
                 .fixedSize(horizontal: false, vertical: true)
 
             // A pop-up (2026-10-27, ChoiceGroup.swift). A menu item can't

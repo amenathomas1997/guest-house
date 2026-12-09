@@ -2416,7 +2416,7 @@ final class EnterpriseInstallTests: XCTestCase {
         let webdav = try XCTUnwrap(rocky.range(of: "avm_rocky_webdav || echo"), "Rocky gets AlmaLinux's shared folder service")
         XCTAssertLessThan(webdav.lowerBound, marker.lowerBound)
         // A failed check stops it: a function that returns, not `( set -e ) ||`.
-        XCTAssertTrue(rocky.contains("rpm -K \"/tmp/$f\" | grep -q 'signatures OK' || return 1"))
+        XCTAssertTrue(rocky.contains("rpm -K \"$D/$f\" | grep -q 'signatures OK' || return 1"))
         XCTAssertFalse(rocky.contains("( set -e"))
         XCTAssertTrue(rocky.contains(UbuntuInstallPipeline.rockyKeySHA256), "AlmaLinux's key is pinned")
         XCTAssertFalse(alma.contains("RPM-GPG-KEY-AlmaLinux-10"), "AlmaLinux has its own")
@@ -3314,6 +3314,16 @@ final class InstallWedgeTests: XCTestCase {
 }
 
 final class MicrophoneOffWatchTests: XCTestCase {
+    /// 2026-12-09: Windows' services' age decides when the agent gives
+    /// it; with no answer, ten minutes from the boot.
+    func testABootIsToldFromARecordingByTheServicesAge() {
+        XCTAssertFalse(MicrophoneOffWatch.pastBoot(servicesUpFor: 2, secondsSinceBoot: 400), "a slow boot: its services have only just started")
+        XCTAssertTrue(MicrophoneOffWatch.pastBoot(servicesUpFor: 106, secondsSinceBoot: 125))
+        XCTAssertTrue(MicrophoneOffWatch.pastBoot(servicesUpFor: 90_000, secondsSinceBoot: 12), "a saved session carried on")
+        XCTAssertFalse(MicrophoneOffWatch.pastBoot(servicesUpFor: nil, secondsSinceBoot: 300), "no answer: still starting")
+        XCTAssertTrue(MicrophoneOffWatch.pastBoot(servicesUpFor: nil, secondsSinceBoot: 601), "no agent at all: after ten minutes")
+    }
+
     private let line = "audio: Could not create a backend for voice `adc'"
 
     func testTheStartsOwnLineIsNotSpoken() {

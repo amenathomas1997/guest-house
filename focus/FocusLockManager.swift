@@ -257,6 +257,22 @@ class FocusLockManager: ObservableObject {
     private var droppedBySystem: String?
     private var toldHowToLeave = false
     private var toldAboutVoiceOverKeys = false
+    /// 2026-12-09, tenth audit #5.9: watches the Mac's VoiceOver while the
+    /// keyboard is in a machine. Non-nil only while locked, and only when
+    /// VoiceOver was on as the keyboard went in.
+    private var voiceOverWatch: NSKeyValueObservation?
+    /// MacVoiceOver's note on disk (MacGuest.swift, its flagKey; the same
+    /// words, as that one is private): "VoiceOver was turned off for a
+    /// machine, bring it back".
+    private static let macVoiceOverOffKey = "AVMMacVoiceOverTurnedOff"
+
+    /// VoiceOver went off, or back on, while the keyboard is in a machine.
+    private func macVoiceOverChangedInMachine() {
+        guard isLocked, voiceOverWatch != nil else { return }
+        let on = NSWorkspace.shared.isVoiceOverEnabled
+        UserDefaults.standard.set(!on, forKey: Self.macVoiceOverOffKey)
+        AVMLog.write("Guest House: MacVoiceOver — turned \(on ? "back on" : "off") while the keyboard is in a machine.")
+    }
     /// When Guest House last stopped being the active app while locked, and in
     /// which machine (sixth audit): a screen saver that starts first, then
     /// locks the screen, unlocked through that path.
@@ -277,7 +293,7 @@ class FocusLockManager: ObservableObject {
             AVMLog.write("Guest House: FocusLock — \(guest) isn't running any more; nothing to say about returning to it.")
             return
         }
-        Announcer.shared.announce("Your keyboard is on the Mac. Press Command Shift E to return to \(guest).", tone: .info)
+        Announcer.shared.announce("Your keyboard is on the Mac. Press Command-Shift-E to return to \(guest).", tone: .info)
     }
 
     /// Whether the Mac's screen is locked now (2026-10-28, fifth audit):
@@ -370,7 +386,7 @@ class FocusLockManager: ObservableObject {
         guard NSApp.isActive else {
             let guest = enteringName
             AVMLog.write("Guest House: FocusLock.lock() — Guest House is not the active app; not locking.")
-            Announcer.shared.announce("\(guest) is running. To use it, switch to Guest House and press Command Shift E.", tone: .info)
+            Announcer.shared.announce("\(guest) is running. To use it, switch to Guest House and press Command-Shift-E.", tone: .info)
             return
         }
         MacShortcutsInMachine.off()
@@ -415,7 +431,18 @@ class FocusLockManager: ObservableObject {
         // first time in a run; and whether it was on is remembered, so if
         // the person turns it off with Command-F5 while in the machine,
         // unlock() turns it back on, as macOS machines already had it.
-        let voiceOverOn = MacVoiceOver.noteEnteringGuest()
+        // 2026-12-09, tenth audit #5.9: remembered here, and written to
+        // disk only once VoiceOver is seen to go off in the machine. It was
+        // written at every entry with VoiceOver on (noteEnteringGuest),
+        // though nothing had turned it off; after a crash or a power cut in
+        // a machine, the next launch then turned VoiceOver on for whoever
+        // had it off by then.
+        let voiceOverOn = NSWorkspace.shared.isVoiceOverEnabled
+        AVMLog.write("Guest House: MacVoiceOver — \(voiceOverOn ? "on" : "off") as the keyboard goes into a machine.")
+        voiceOverWatch?.invalidate()
+        voiceOverWatch = voiceOverOn ? NSWorkspace.shared.observe(\.isVoiceOverEnabled, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in self?.macVoiceOverChangedInMachine() }
+        } : nil
         var enteringWords = "Entering \(guestName)\(wayOut)"
         if voiceOverOn, !toldAboutVoiceOverKeys {
             toldAboutVoiceOverKeys = true
@@ -456,7 +483,17 @@ class FocusLockManager: ObservableObject {
         // announcement, for the same queue-flush reason as lock().
         CapsLockRemapper.shared.restoreForUnlock()
         // The Mac's VoiceOver back on, if it was on when the keyboard went
-        // in and has been turned off since (2026-11-16).
+        // in and has been turned off since (2026-11-16). Looked at here
+        // too (2026-12-09, tenth audit #5.9), in case the watch's word has
+        // not arrived yet; restoreAfterGuest clears the note once VoiceOver
+        // is on its way.
+        if let watch = voiceOverWatch {
+            watch.invalidate()
+            voiceOverWatch = nil
+            if !NSWorkspace.shared.isVoiceOverEnabled {
+                UserDefaults.standard.set(true, forKey: Self.macVoiceOverOffKey)
+            }
+        }
         MacVoiceOver.restoreAfterGuest()
         Announcer.shared.announce("Entering Mac", tone: .leaveGuest)
         AVMLog.write("Guest House: FocusLock.unlock() — NOW UNLOCKED (isLocked=false).")
@@ -706,6 +743,8 @@ class FocusLockManager: ObservableObject {
         unregisterHotKey()
         NSApp.presentationOptions = []
         MacShortcutsInMachine.on()
+        voiceOverWatch?.invalidate()
+        voiceOverWatch = nil
     }
 }
 

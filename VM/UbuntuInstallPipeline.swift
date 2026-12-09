@@ -460,6 +460,29 @@ nonisolated enum UbuntuPipelineStage: Int, CaseIterable, Sendable {
     }
 }
 
+/// A failed step's reason ends with the tool's own words in brackets:
+/// "Couldn't build the installer copy. (xorriso exit 5: …)". 2026-12-09,
+/// WCAG audit W4 (3.3.1): those words were said aloud and shown. Now what
+/// is said and shown stops before the bracket, and the bracket's contents
+/// go to the log (VMManager, where the failure is announced). Used by the
+/// Windows pipeline's errors too.
+nonisolated enum ToolWords {
+    private static func cut(_ reason: String) -> Range<String.Index>? {
+        guard reason.hasSuffix(")") else { return nil }
+        return reason.range(of: ". (")
+    }
+    /// The reason without the tool's words.
+    static func plain(_ reason: String) -> String {
+        guard let cut = cut(reason) else { return reason }
+        return String(reason[..<cut.lowerBound]) + "."
+    }
+    /// The tool's words alone; nil when the reason has none.
+    static func detail(_ reason: String) -> String? {
+        guard let cut = cut(reason) else { return nil }
+        return String(reason[cut.upperBound...].dropLast())
+    }
+}
+
 nonisolated enum UbuntuPipelineError: LocalizedError {
     case toolNotFound(String)
     case notAnUbuntuInstaller(String)
@@ -468,14 +491,24 @@ nonisolated enum UbuntuPipelineError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .toolNotFound(let name):
-            return "A required tool (\(name)) is missing from the app. This is a build problem, not something you did."
+        case .toolNotFound:
+            return "Part of Guest House is missing, a tool it builds installers with. This is a fault in this copy of Guest House, not something you did."
         case .notAnUbuntuInstaller(let reason):
             return reason
         case .stageFailed(let stage, let reason):
-            return "\(stage.label) failed. \(reason)"
+            return "\(stage.label) failed. \(ToolWords.plain(reason))"
         case .accountMissing:
-            return "The account details for this virtual machine are missing, so it can't be installed without questions. Delete this virtual machine and create it again with the Setup Wizard."
+            return "The account details for this virtual machine are missing, so it can't be installed without questions. Next: delete this virtual machine and make it again with the Setup Wizard."
+        }
+    }
+
+    /// What the description leaves out, for the log: a missing tool's file
+    /// name, or the words of the tool that failed.
+    var toolWords: String? {
+        switch self {
+        case .toolNotFound(let name): return "missing from Resources: \(name)"
+        case .stageFailed(_, let reason): return ToolWords.detail(reason)
+        default: return nil
         }
     }
 }
@@ -527,7 +560,7 @@ nonisolated final class UbuntuInstallPipeline {
     @concurrent
     static func identify(isoPath: String) async -> ISOIdentity {
         guard let xorriso = try? toolURL(named: "xorriso") else {
-            return .unreadable("A required tool (xorriso) is missing from the app. This is a build problem, not something you did.")
+            return .unreadable("Part of Guest House is missing, a tool it reads installers with. This is a fault in this copy of Guest House, not something you did. Next: install Guest House again.")
         }
         // One path per -find. On a disc with no /casper/vmlinuz the first
         // -find fails and xorriso stops; see below for what that means.
@@ -1049,28 +1082,25 @@ nonisolated final class UbuntuInstallPipeline {
         echo 'ctl.!default { type hw card 31 }' > $T/etc/avm/spice-vdagent-alsa.conf
         printf '[Service]\\nEnvironment=ALSA_CONFIG_PATH=/etc/avm/spice-vdagent-alsa.conf\\n' > $T/etc/systemd/user/spice-vdagent.service.d/10-avm-no-volume-sync.conf
         # Audio without crackle (2026-10-19, heard in the in-app test): run
-        # PipeWire at 44.1 kHz, the rate Guest House's QEMU audio uses (QMP
-        # query-audiodevs on a running Guest House VM: spice out frequency 44100,
-        # fixed-settings true), so nothing is
-        # resampled, and give the emulated sound card a larger buffer, so
-        # speech doesn't run dry between QEMU's audio ticks.
+        # PipeWire at the one rate Guest House's QEMU audio uses, so nothing
+        # is resampled, with a quantum that doesn't run dry between QEMU's
+        # audio ticks. That rate was 44,100 while QEMU played through SPICE;
+        # it now plays through CoreAudio at out.frequency=48000 for every
+        # machine (VMManager), so 44,100 here had every sound resampled in
+        # QEMU (2026-12-09, tenth audit #3.13). 48,000, for machines
+        # installed from now on; ones installed before keep their file.
+        # The sound card's own buffer is set above (99-avm-sound.conf); a
+        # 50-avm-audio.conf written here with larger numbers for the same
+        # card was overridden by it, and is gone.
         mkdir -p $T/etc/pipewire/pipewire.conf.d $T/etc/wireplumber/wireplumber.conf.d
         cat > $T/etc/pipewire/pipewire.conf.d/10-avm-audio.conf <<'PW'
         context.properties = {
-            default.clock.rate          = 44100
-            default.clock.allowed-rates = [ 44100 ]
+            default.clock.rate          = 48000
+            default.clock.allowed-rates = [ 48000 ]
             default.clock.quantum       = 1024
             default.clock.min-quantum   = 1024
         }
         PW
-        cat > $T/etc/wireplumber/wireplumber.conf.d/50-avm-audio.conf <<'WP'
-        monitor.alsa.rules = [
-          {
-            matches = [ { node.name = "~alsa_output.*" } ]
-            actions = { update-props = { api.alsa.period-size = 1024, api.alsa.headroom = 8192 } }
-          }
-        ]
-        WP
         # The UNATTEND volume stays attached for the marker; keep it out of
         # the desktop's drive list (and out of Orca's announcements).
         echo 'ENV{ID_FS_LABEL}=="UNATTEND", ENV{UDISKS_IGNORE}="1"' > $T/etc/udev/rules.d/99-avm-unattend.rules
@@ -1193,7 +1223,7 @@ nonisolated final class UbuntuInstallPipeline {
         ])
         guard build.code == 0 else {
             throw UbuntuPipelineError.stageFailed(stage: .rebuildISO,
-                                                 reason: "Couldn't build the installer copy. Check that the Mac has about 5 GB free. (xorriso exit \(build.code): \(build.output.suffix(300)))")
+                                                 reason: "Couldn't build the installer copy. Check that the Mac has about 5 gigabytes free. (xorriso exit \(build.code): \(build.output.suffix(300)))")
         }
 
         // Postcondition: the copy's boot menu is the edited one and the
@@ -1858,9 +1888,15 @@ nonisolated final class UbuntuInstallPipeline {
     static let rockyWebDAV = """
         # The shared folder's service, which Rocky doesn't package: AlmaLinux's,
         # signature-checked (see Guest House's source).
-        avm_rocky_webdav() {
+        # In a folder of root's own, made new each time (2026-12-09, tenth
+        # audit #2.3): the key and the packages had fixed names in /tmp, where
+        # another account in the machine could make them first and stop the
+        # repair, or, with the kernel's protections off, swap a package
+        # between its check and its install.
+        avm_rocky_webdav_in() {
+          D=$1
           B=https://repo.almalinux.org/almalinux/10/AppStream/aarch64/os/Packages
-          K=/tmp/avm-alma10.key
+          K=$D/alma10.key
           curl -fsSL -o "$K" https://repo.almalinux.org/almalinux/RPM-GPG-KEY-AlmaLinux-10 || return 1
           [ "$(sha256sum "$K" | cut -d' ' -f1)" = \(rockyKeySHA256) ] || return 1
           BEFORE=$(rpm -q gpg-pubkey | sort)
@@ -1868,16 +1904,22 @@ nonisolated final class UbuntuInstallPipeline {
           L=$(curl -fsSL "$B/" | grep -o -E 'href="(libphodav|spice-webdavd)-[0-9][A-Za-z0-9._+-]*[.]aarch64[.]rpm"' | sed 's/href="//; s/"$//' | sort -V | awk -F- '{n=$1; if ($1=="spice") n=$1"-"$2; last[n]=$0} END {for (k in last) print last[k]}')
           [ "$(echo "$L" | grep -c .)" = 2 ] || return 1
           for f in $L; do
-            curl -fsSL -o "/tmp/$f" "$B/$f" || return 1
-            rpm -K "/tmp/$f" | grep -q 'signatures OK' || return 1
+            curl -fsSL -o "$D/$f" "$B/$f" || return 1
+            rpm -K "$D/$f" | grep -q 'signatures OK' || return 1
           done
-          dnf install -y -q --enablerepo=devel $(for f in $L; do echo "/tmp/$f"; done) || return 1
-          rm -f /tmp/libphodav-*.rpm /tmp/spice-webdavd-*.rpm "$K"
+          dnf install -y -q --enablerepo=devel $(for f in $L; do echo "$D/$f"; done) || return 1
           # AlmaLinux's key was for these two packages only.
           for key in $(rpm -q gpg-pubkey); do
             case "$BEFORE" in *"$key"*) ;; *) rpm -e "$key" || true ;; esac
           done
           rpm -q spice-webdavd >/dev/null
+        }
+        avm_rocky_webdav() {
+          W=$(mktemp -d /var/lib/avm-webdav.XXXXXX) || return 1
+          avm_rocky_webdav_in "$W"; R=$?
+          rm -f "$W"/libphodav-*.rpm "$W"/spice-webdavd-*.rpm "$W/alma10.key"
+          rmdir "$W" 2>/dev/null
+          return $R
         }
         avm_rocky_webdav || echo "Guest House: the shared folder's service couldn't be installed from AlmaLinux"
 
@@ -2300,7 +2342,7 @@ nonisolated final class UbuntuInstallPipeline {
         ])
         guard build.code == 0 else {
             throw UbuntuPipelineError.stageFailed(stage: .rebuildISO,
-                                                 reason: "Couldn't build the installer copy. Check that the Mac has about 5 GB free. (xorriso exit \(build.code): \(build.output.suffix(300)))")
+                                                 reason: "Couldn't build the installer copy. Check that the Mac has about 5 gigabytes free. (xorriso exit \(build.code): \(build.output.suffix(300)))")
         }
 
         // Postcondition: both menus are the edited one, the kickstart is on

@@ -146,7 +146,7 @@ enum ProblemReporter {
             }
             zip = made
         } catch {
-            Announcer.shared.announce("The log couldn't be prepared. Reason: \(error.localizedDescription)", tone: .failure)
+            Announcer.shared.announce("The log couldn't be prepared. Reason: \(error.localizedDescription) Next: choose File, then Save Diagnostic Log, and send the saved folder yourself.", tone: .failure)
             return
         }
         let text = opening + makeReport()
@@ -158,7 +158,7 @@ enum ProblemReporter {
         } else {
             // No mail app set up: the zip is shown, to attach by hand.
             NSWorkspace.shared.activateFileViewerSelecting([zip])
-            Announcer.shared.announce("No mail app is set up, so the zipped log is shown in the Finder instead: \(zip.lastPathComponent). Attach it to a message by hand.", tone: .info)
+            Announcer.shared.announce("No mail app is set up, so the zipped log is selected in a Finder window instead. Next: attach it to a message by hand.", tone: .info)
         }
     }
 

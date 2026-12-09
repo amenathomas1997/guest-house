@@ -425,7 +425,10 @@ extension VMConfiguration {
         if ["Guest House Virtual Machines", "AVM" + " Virtual Machines"].contains(parent.lastPathComponent) {
             var info = stat(), users = stat()
             if lstat(parent.path, &info) == 0, stat("/Users", &users) == 0, info.st_dev == users.st_dev, info.st_uid != getuid() {
-                throw MachineFolderError(errorDescription: "The folder \(parent.path) belongs to another account on this Mac, so Guest House won't keep machines in it. Next: move the machine to a folder of your own.")
+                // 2026-12-09, WCAG audit W9 (3.1.6): the folder's name, not
+                // its path, in what is said.
+                AVMLog.write("Guest House: machine folder — \(parent.path) belongs to another account")
+                throw MachineFolderError(errorDescription: "The folder \(parent.lastPathComponent) belongs to another account on this Mac, so Guest House won't keep machines in it. Next: move the machine to a folder of your own.")
             }
         }
         chmod(dir.path, 0o700)

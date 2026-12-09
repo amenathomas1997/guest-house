@@ -229,15 +229,6 @@ private struct QMPError: Decodable {
     let error: ErrorDetail
 }
 
-private struct QMPEvent: Decodable {
-    let event: String
-    let timestamp: QMPTimestamp?
-    struct QMPTimestamp: Decodable {
-        let seconds: Int
-        let microseconds: Int
-    }
-}
-
 // MARK: - Diagnostic Logging
 
 /// Forwards to AVMLog, the single file logger (see AVMLog.swift).
@@ -314,9 +305,6 @@ final class VMActivity: ObservableObject {
 
     var isRunning: Bool { state == .running }
     var isRunningOrPaused: Bool { state == .running || state == .paused }
-    /// Another machine can always start (2026-10-27, several machines at
-    /// once); starting one that's already running brings it forward.
-    var canStart: Bool { true }
 }
 
 // MARK: - VMManager
@@ -468,13 +456,6 @@ final class VMManager: ObservableObject {
 
     private(set) var spiceSocketPath: String = ""
 
-    /// Called when the install-media pipeline's validation gate returns a
-    /// WARNING (e.g. the requested edition isn't on the ISO). Return true to
-    /// proceed, false to abort the VM start. The UI can set this to present a
-    /// VoiceOver alert. If unset, Guest House notes the warning in the console and
-    /// proceeds (matching the pipeline's own headless default).
-    var installWarningHandler: ((String) async -> Bool)?
-
     // MARK: Private — swtpm process
 
     private var swtpmProcess: Process?
@@ -486,6 +467,32 @@ final class VMManager: ObservableObject {
     /// was said in it (2026-12-08, MicrophoneOffLogic.swift).
     private var qemuStartedAt: Date?
     private var microphoneWatch = MicrophoneOffWatch()
+    /// When the guest last restarted inside this run, from QEMU's RESET
+    /// event (2026-12-09, tenth audit #3.5): Windows' boot opens the
+    /// microphone once by itself, so the notice's quiet time starts over.
+    /// Guest House has no event reader, so this is only as new as the last
+    /// QMP command's reply (sendQMPCommand); microphoneWithoutSource asks
+    /// QEMU one thing first for that reason.
+    private var guestRestartedAt: Date?
+    /// This run of QEMU carried on a saved session, so nothing booted
+    /// (2026-12-09, the microphone notice: see microphoneWithoutSource).
+    private var carriedOnSavedSession = false
+    /// The guest-clock loops begun after a pause or a wake, counted
+    /// (2026-12-09, tenth audit #1.8): a loop that isn't the newest gives
+    /// no verdict and sets nothing more.
+    private var clockLoopGeneration = 0
+    /// The start's own wait to set the clock (setGuestClockOnceItAnswers)
+    /// is still going (tenth audit #1.3, #1.11): it goes on through a
+    /// pause, so a Resume needn't begin a second one.
+    private var clockAtStartLoops = 0
+    /// A Resume left the clock to the start's wait, which was still going
+    /// (2026-12-09, review of the tenth audit's fixes): if that wait ends
+    /// with the clock unset, it owes the Resume a try of its own.
+    private var clockOwedAfterStartWait = false
+    /// The guest agent has set the clock at least once in this run of QEMU
+    /// (tenth audit #1.9): a machine it has never answered in may have no
+    /// agent at all (SleepCoordinator).
+    private(set) var guestClockWasSetThisRun = false
     /// For --test-microphone-off.
     var microphoneNoticeSaid: Bool { microphoneWatch.spoken }
     /// QEMU's pid while it runs, for the helper to check it's the one
@@ -495,6 +502,9 @@ final class VMManager: ObservableObject {
     /// Guest file handles a close didn't confirm; see openGuestFile.
     var leakedGuestHandles: Set<Int> = []
     var leakedGuestHandlesPID = 0
+    /// The agent's last refusal written to the log, and when; see agentCall.
+    var lastAgentRefusalLogged: String?
+    var lastAgentRefusalLoggedAt: Date?
     /// When this machine last started, for the health check's fault reports.
     var startedAt: Date?
     private var qemuStdErrPipe: Pipe?
@@ -503,7 +513,6 @@ final class VMManager: ObservableObject {
 
     private var qmpSocket: FileHandle?
     private var qmpConnected = false
-    private var qmpReadSource: DispatchSourceRead?
 
     // Serializes QMP command/response pairs. The QMP socket carries one
     // request→response exchange at a time; if two callers (e.g. the boot keypress
@@ -536,7 +545,6 @@ final class VMManager: ObservableObject {
         drawsOnGPU ? "Guest House reads \(machineName)'s screen from its window, as its graphics chip draws it. Next: open its window, then try again." : nil
     }
     private var vmSocketDir: URL?
-    /// The QEMU guest agent's socket (GuestAgent.swift), in vmSocketDir.
     /// A test job's machine with no sound at all, in a Debug build only
     /// (2026-11-18): with the Mac locked and its headset off, Core Audio
     /// answered for no output, so no live job could start a machine, and a
@@ -550,6 +558,7 @@ final class VMManager: ObservableObject {
         #endif
     }()
 
+    /// The QEMU guest agent's socket (GuestAgent.swift), in vmSocketDir.
     var guestAgentSocketPath: String? { vmSocketDir?.appendingPathComponent("qga.sock").path }
 
     // Boot keypress: an async Task (NOT a Timer) that sends Enter repeatedly
@@ -831,12 +840,13 @@ final class VMManager: ObservableObject {
         } catch {
             try? fm.removeItem(at: nvram)
             avmLog("prepareNVRAM: FAILED to write NVRAM: \(error)")
-            throw AVMError.diskCreationFailed("The firmware settings file couldn't be written: \(error.localizedDescription)")
+            throw AVMError.diskCreationFailed("The machine's start-up settings file couldn't be written.")
         }
         guard size() == pflashSize else {
             let got = size() ?? 0
             try? fm.removeItem(at: nvram)
-            throw AVMError.diskCreationFailed("The firmware settings file came out \(got) bytes, not 64 MB.")
+            avmLog("prepareNVRAM: the NVRAM file came out \(got) bytes, not 64 MB")
+            throw AVMError.diskCreationFailed("The machine's start-up settings file came out the wrong size.")
         }
         avmLog("prepareNVRAM: created padded NVRAM (\(data.count) bytes) from edk2-arm-vars.fd")
     }
@@ -864,7 +874,7 @@ final class VMManager: ObservableObject {
             let detail = String(decoding: errors.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
             try? FileManager.default.removeItem(at: nvram)
             avmLog("prepareSecureBootNVRAM: qemu-img convert failed (status \(convert.terminationStatus), size \(size)): \(detail)")
-            throw AVMError.diskCreationFailed("The Secure Boot settings store could not be made. \(detail)")
+            throw AVMError.diskCreationFailed("The Secure Boot settings couldn't be made. Details are in the diagnostic log.")
         }
         avmLog("prepareSecureBootNVRAM: created Secure Boot NVRAM (Microsoft keys enrolled) from edk2-arm-secure-vars.fd")
     }
@@ -1034,7 +1044,7 @@ final class VMManager: ObservableObject {
                     ? " NVDA is talking in it."
                     : report.contains("jaws-installed")
                         ? " JAWS is talking in it."
-                        : " Enter Windows and press Control Command Return to turn on Narrator."
+                        : " Enter Windows and press Control-Command-Return to turn on Narrator."
                 KeepAwake.end("install-\(configuration.id.uuidString)")
                 Announcer.shared.announce("Windows is installed and signed in.\(talking)", tone: .success)
                 // Setup's drives come out now (2026-10-29), not at the next Start.
@@ -1045,14 +1055,14 @@ final class VMManager: ObservableObject {
                 lastProgress = Date()
                 let minutes = Int(Date().timeIntervalSince(installStart) / 60)
                 Announcer.shared.announce(microsoftAccount
-                    ? "Windows is still setting up, \(minutes) minutes so far. With a Microsoft account, it stops at its sign-in pages for you: enter Windows and press Control Command Return for Narrator to hear where it is."
+                    ? "Windows is still setting up, \(minutes) minutes so far. With a Microsoft account, it stops at its sign-in pages for you: enter Windows and press Control-Command-Return for Narrator to hear where it is."
                     : "Windows is still setting up, \(minutes) minutes so far.", tone: .info)
             }
             if !warnedAtHour, Date().timeIntervalSince(since) > 60 * 60 {
                 warnedAtHour = true
                 avmLog("installWatchdog: no first sign-in 60 minutes after the marker; watching on quietly")
                 if !quietAfterAnHour {
-                    Announcer.shared.announce("Windows has been setting up for an hour without reaching its first sign-in; one of its steps may be waiting. Next: enter Windows and turn on Narrator with Control Command Return to hear where it is.", tone: .failure)
+                    Announcer.shared.announce("Windows has been setting up for an hour without reaching its first sign-in; one of its steps may be waiting. Next: enter Windows and turn on Narrator with Control-Command-Return to hear where it is.", tone: .failure)
                 }
             }
         }
@@ -1169,7 +1179,11 @@ final class VMManager: ObservableObject {
         // valid disc image", and only after the screen readers downloaded.
         guard fm.fileExists(atPath: iso) else {
             let file = (iso as NSString).lastPathComponent
-            let message = "\(configuration.name) can't install: its installer, \(file), isn't where it was. Next: if it's on a drive, connect the drive; otherwise make a new virtual machine and choose the installer again."
+            // 2026-12-09, WCAG audit W9 (3.1.6): the file's name is in the log,
+            // not in what is said; names such as Win11_25H2_English_Arm64.iso
+            // aren't words.
+            avmLog("ensureInstallMedia: the installer \(file) isn't at its path")
+            let message = "\(configuration.name) can't install: its installer file isn't where it was. Next: if it's on a drive, connect the drive; otherwise make a new virtual machine and choose the installer again."
             Announcer.shared.announce(message, tone: .failure)
             throw AVMError.refused(message)
         }
@@ -1313,10 +1327,13 @@ final class VMManager: ObservableObject {
                 throw CancellationError()
             }
             avmLog("ensureInstallMedia: pipeline FAILED: \(error.localizedDescription)")
+            // The tool's own words (2026-12-09, WCAG audit W4): the line
+            // above no longer has them, since it is also what is said.
+            if let detail = (error as? PipelineError)?.toolWords { avmLog("ensureInstallMedia: the tool said: \(detail)") }
             UsageCounts.note(.installMediaFailedWindows)   // fork-only-line
             appendConsole("Guest House: Install media build failed: \(error.localizedDescription)\n")
             Announcer.shared.announce(
-                "Install media build failed. \(error.localizedDescription)",
+                "Install media build failed. \(error.localizedDescription)\(Self.nextStepAfterMediaFailure(error))",
                 tone: .failure
             )
             throw error
@@ -1384,10 +1401,11 @@ final class VMManager: ObservableObject {
                 throw CancellationError()
             }
             avmLog("ensureUbuntuInstallMedia: pipeline FAILED: \(error.localizedDescription)")
+            if let detail = (error as? UbuntuPipelineError)?.toolWords { avmLog("ensureUbuntuInstallMedia: the tool said: \(detail)") }
             UsageCounts.note(.installMediaFailedLinux)   // fork-only-line
             appendConsole("Guest House: Install media build failed: \(error.localizedDescription)\n")
             Announcer.shared.announce(
-                "Install media build failed. \(error.localizedDescription)",
+                "Install media build failed. \(error.localizedDescription)\(Self.nextStepAfterMediaFailure(error))",
                 tone: .failure
             )
             throw error
@@ -1400,21 +1418,38 @@ final class VMManager: ObservableObject {
         }
     }
 
-    /// Main-actor warning gate for the pipeline's validation WARN tier. Asks the
-    /// UI via installWarningHandler if one is set; otherwise notes the warning in
-    /// the console and proceeds (the pipeline's own headless default).
+    /// Main-actor warning gate for the pipeline's validation WARN tier (e.g.
+    /// the requested edition isn't on the ISO): says the warning, notes it in
+    /// the console and proceeds, which is the pipeline's own headless default.
+    /// (2026-12-09, tenth audit, dead code: the installWarningHandler a view
+    /// could set to ask instead was never set by any view, and is gone.)
+    /// What to do after a failed media build (2026-12-09, WCAG audit W4,
+    /// 3.3.3): the failure was said with no next step. A reason that names
+    /// its own step (the wrong kind of installer, a refusal) gets nothing
+    /// added: "try again" would be false advice for it.
+    private static func nextStepAfterMediaFailure(_ error: Error) -> String {
+        switch error {
+        case PipelineError.validationHardStop(_), UbuntuPipelineError.notAnUbuntuInstaller(_),
+             UbuntuPipelineError.accountMissing, AVMError.refused(_):
+            return ""
+        case PipelineError.isoMountFailed(_):
+            return " Next: make a new virtual machine with a fresh copy of the installer."
+        case PipelineError.toolNotFound(_), UbuntuPipelineError.toolNotFound(_):
+            return " Next: install Guest House again."
+        default:
+            return " Next: choose Start to try again. If it fails again, choose Help, then Report a Problem."
+        }
+    }
+
     private func handleInstallWarning(_ reason: String) async -> Bool {
         // Not for a machine stopped meanwhile (2026-10-29, sixth audit): a
         // Force Stop during the ISO check said the image might be corrupted.
         guard buildIsWanted else { return false }
-        if let handler = installWarningHandler {
-            return await handler(reason)
-        }
         // Said, not only written to a console nobody reads (2026-10-28,
-        // fourth audit): no view sets a handler.
+        // fourth audit).
         Announcer.shared.announce(reason, tone: .info)
         appendConsole("Guest House: WARNING — \(reason) Proceeding.\n")
-        avmLog("handleInstallWarning: no UI handler set; proceeding past: \(reason)")
+        avmLog("handleInstallWarning: proceeding past: \(reason)")
         return true
     }
 
@@ -1437,6 +1472,17 @@ final class VMManager: ObservableObject {
             throw AVMError.refused(refusal)
         }
 
+        // Nor while its disk is being repaired, given a restore point,
+        // made larger or copied (2026-12-09, tenth audit #1.5; DiskBusy.swift):
+        // on a share without file locking QEMU would have started on a disk
+        // in the middle of that work. Said here, as above.
+        if DiskBusy.contains(configuration.id) {
+            let refusal = "\(configuration.name) can't start yet: Guest House is checking, changing or copying its disk. Next: wait for that to finish, then start it. If it never does, quit Guest House and open it again."
+            avmLog("startVM: the machine's disk is busy; refusing")
+            Announcer.shared.announce(refusal, tone: .failure)
+            throw AVMError.refused(refusal)
+        }
+
         guard case .stopped = state else {
             avmLog("startVM: not stopped, aborting")
             throw AVMError.vmAlreadyRunning
@@ -1445,8 +1491,10 @@ final class VMManager: ObservableObject {
         guard let qemuURL = qemuBinaryURL else {
             let msg = "qemu-system-aarch64 was not found in Guest House.app/Contents/Resources."
             avmLog("startVM: \(msg)")
-            state = .error(msg)
-            Announcer.shared.announce("The virtual machine can't start: part of Guest House is missing (QEMU). Next: install Guest House again.", tone: .failure)
+            // 2026-12-09, WCAG audit W4, W9: said and shown without the
+            // program's file name, which stays in the log line above.
+            state = .error("Part of Guest House is missing: the engine that runs machines. Install Guest House again.")
+            Announcer.shared.announce("The virtual machine can't start: part of Guest House is missing, the engine that runs machines. Next: install Guest House again.", tone: .failure)
             throw AVMError.binaryNotFound("qemu-system-aarch64")
         }
         avmLog("startVM: found QEMU executable at \(qemuURL.path)")
@@ -1516,7 +1564,7 @@ final class VMManager: ObservableObject {
                 }
                 let addresses = RemoteDesktop.addresses(for: configuration, port: port)
                 avmLog("startVM: Remote Desktop port \(wanted) is in use on the Mac; using \(port)")
-                Announcer.shared.announce("Port \(wanted) is in use on your Mac, so \(configuration.name)'s Remote Desktop moved to port \(port). In the Windows App, use \(addresses.name), or \(addresses.ip).", tone: .info)
+                Announcer.shared.announce("Port \(wanted) is in use on your Mac, so \(configuration.name)'s Remote Desktop moved to port \(port). In the Windows App, use \(addresses.name). The address in numbers is in \(configuration.name)'s Settings, under Remote Desktop.", tone: .info)
             } else if !RemoteDesktop.isPortFree(port, network: configuration.remoteDesktopReachesNetwork) {
                 avmLog("startVM: Remote Desktop port \(port) and the next ones are all in use; starting without the forwarding")
                 configuration.remoteDesktopPort = nil
@@ -1561,11 +1609,15 @@ final class VMManager: ObservableObject {
             let folderDisk = runtimeDir.appendingPathComponent("disk.qcow2").resolvingSymlinksInPath().standardizedFileURL.path
             if booted.caseInsensitiveCompare(folderDisk) != .orderedSame,
                FileManager.default.fileExists(atPath: booted), FileManager.default.fileExists(atPath: folderDisk) {
-                throw AVMError.refused("\(configuration.name)'s settings name a disk, \(booted), that isn't the one in its folder, \(folderDisk), so Guest House won't start it. Next: report the problem from the Help menu.")
+                // 2026-12-09, WCAG audit W9 (3.1.6): the two paths are in the
+                // log; read aloud, a path is a minute of letters and slashes.
+                avmLog("startVM: the settings' disk \(booted) isn't the folder's \(folderDisk); refusing")
+                throw AVMError.refused("\(configuration.name)'s settings name a disk that isn't the one in its folder, so Guest House won't start it. Next: choose Help, then Report a Problem.")
             }
         }
         if diskIsOffloaded(runtimeDir: runtimeDir) {
-            throw AVMError.refused("\(configuration.name)'s disk has been moved off this Mac by iCloud or another file provider, so Guest House won't start it: starting would treat it as a new machine. Next: in Finder, download \(runtimeDir.path), then start it again, and keep machines out of folders iCloud syncs.")
+            avmLog("startVM: the disk in \(runtimeDir.path) is not on this Mac (a file provider holds it); refusing")
+            throw AVMError.refused("\(configuration.name)'s disk has been moved off this Mac by iCloud or another service that syncs files, so Guest House won't start it: starting would treat it as a new machine. Next: in Finder, find the folder \(configuration.name) is kept in and choose Download Now, then start it again, and keep machines out of folders iCloud syncs.")
         }
         var installComplete = checkInstallCompleteMarker(configuration: configuration, runtimeDir: runtimeDir)
         var setupMayNotFinish = false
@@ -1593,7 +1645,7 @@ final class VMManager: ObservableObject {
         } catch {
             // A saved state Guest House can't read (2026-10-28, fifth audit): booted
             // fresh, the next Start loaded it over that session's work.
-            throw AVMError.refused("Guest House can't tell whether \(configuration.name) is saved with its apps open, so it didn't start. Next: try again; if this keeps happening, report the problem from the Help menu.")
+            throw AVMError.refused("Guest House can't tell whether \(configuration.name) is saved with its apps open, so it didn't start. Next: try again; if this keeps happening, choose Help, then Report a Problem.")
         }
         let resuming = resumePlan != nil
         // After each wait in this part (2026-11-10, fourth audit of
@@ -1744,8 +1796,8 @@ final class VMManager: ObservableObject {
             try prepareNVRAM(configuration: configuration, runtimeDir: runtimeDir)
         } catch {
             let message = configuration.usesSecureBoot
-                ? "\(configuration.name) could not start with Secure Boot. Reason: \(error.localizedDescription) Next: save the diagnostic log and report the problem, or turn off Secure Boot in Settings."
-                : "\(configuration.name) could not start: its firmware settings couldn't be written. Reason: \(error.localizedDescription) Next: make room on the Mac's drive, then press Start again."
+                ? "\(configuration.name) could not start with Secure Boot. Reason: \(error.localizedDescription) Next: turn off Secure Boot in its Settings, or choose Help, then Report a Problem."
+                : "\(configuration.name) could not start: its start-up settings, the firmware's, couldn't be written. Reason: \(error.localizedDescription) Next: make room on the Mac's drive, then press Start again."
             Announcer.shared.announce(message, tone: .failure)
             state = .error(message)
             throw error
@@ -1802,6 +1854,7 @@ final class VMManager: ObservableObject {
 
         if let resumePlan {
             try await resumeSavedState(resumePlan, configuration: configuration, runtimeDir: runtimeDir)
+            carriedOnSavedSession = true
             try ensureStillStarting()
         }
 
@@ -1809,7 +1862,6 @@ final class VMManager: ObservableObject {
         startedAt = Date()
         UsageCountsSender.noteStart(configuration)   // fork-only-line
         appendConsole("Guest House: VM is running.\n")
-        beginQMPEventMonitoring()
         // THE CLOCK AT EVERY START (2026-11-26): Windows reads the hardware
         // clock, which is the Mac's local time, in its own time zone, so a
         // Windows whose zone isn't the Mac's (the Windows test machine is on
@@ -1947,7 +1999,7 @@ final class VMManager: ObservableObject {
                 Announcer.shared.announce(message, tone: .failure)
             default:
                 Announcer.shared.announce(
-                    "\(configuration.name) could not start. Reason: \(reason) Next: try Start again. If it fails again, save the diagnostic log and report the problem.",
+                    "\(configuration.name) could not start. Reason: \(reason) Next: try Start again. If it fails again, choose Help, then Report a Problem.",
                     tone: .failure
                 )
             }
@@ -1966,7 +2018,7 @@ final class VMManager: ObservableObject {
         // Nor while a restore point is taken (2026-10-29, seventh audit): the
         // point captured a Windows in the middle of shutting down.
         if takingRestorePoint {
-            throw AVMError.refused("\(machineName) is taking a restore point; it can shut down when that's done.")
+            throw AVMError.refused("\(machineName) is saving a restore point; it can shut down when that's done.")
         }
         state = .stopping
         do {
@@ -2013,10 +2065,6 @@ final class VMManager: ObservableObject {
     /// new session with a new manager.
     private static var forceStoppedProcesses: [UUID: [Process]] = [:]
 
-    /// Waits, bounded, for the machine's force-stopped processes. QEMU can
-    /// outlive Force Stop by two seconds (SIGKILL comes then), still holding
-    /// the disk's lock, and a new QEMU exited on it: "stopped unexpectedly",
-    /// with no reason. The limit is past that SIGKILL.
     /// Up to five seconds for a force-stopped QEMU of this machine to end,
     /// so its disks can be read as it left them. Nothing thrown.
     private func waitForQEMUToEnd(of configuration: VMConfiguration) async {
@@ -2027,6 +2075,10 @@ final class VMManager: ObservableObject {
         }
     }
 
+    /// Waits, bounded, for the machine's force-stopped processes. QEMU can
+    /// outlive Force Stop by two seconds (SIGKILL comes then), still holding
+    /// the disk's lock, and a new QEMU exited on it: "stopped unexpectedly",
+    /// with no reason. The limit is past that SIGKILL.
     private func waitForForceStoppedProcesses(of configuration: VMConfiguration) async throws {
         guard let processes = Self.forceStoppedProcesses[configuration.id] else { return }
         let clock = SuspendingClock()
@@ -2094,38 +2146,88 @@ final class VMManager: ObservableObject {
         appendConsole("Guest House: VM force-stopped.\n")
     }
 
-    func pauseVM() async throws {
-        guard case .running = state else { return }
+    /// True when this call paused the machine; false when it was not
+    /// running, or when something else got there first (another pause, a
+    /// Shut Down). SleepCoordinator undoes only the pauses that were its own.
+    @discardableResult
+    func pauseVM() async throws -> Bool {
+        guard case .running = state else { return false }
         await WindowsKeyboard.shared.releaseHeldKeys(before: self)
         do {
             try await sendQMPCommand("stop", arguments: nil)
         } catch {
+            // Paused meanwhile by another pause (2026-12-09, tenth audit
+            // #1.2): it stays paused, and this one has nothing to report.
+            if case .paused = state { return false }
             // No answer in time (2026-10-26, code audit): QEMU may still
             // have paused, leaving Guest House saying "running" over a frozen guest.
             // Asked what QEMU's state is, and it's let go again if paused.
             if let status = try? await sendQMPCommand("query-status", arguments: nil) as? [String: Any],
                (status["running"] as? Bool) == false {
+                // Looked at again after that wait (tenth audit #1.2).
+                if case .paused = state { return false }
                 _ = try? await sendQMPCommand("cont", arguments: nil)
             }
             throw error
         }
+        // Two pauses in flight (2026-12-09, tenth audit #1.2): Pause chosen
+        // twice, or Pause as the lid closes. Both sent `stop`; the first
+        // set .paused, and the second took that for the Shut Down case
+        // below and sent `cont`: the guest ran while its row said Paused.
+        // The other pause holds, so this one leaves it be.
+        if case .paused = state { return false }
         // Still running when the pause lands (2026-10-26, code audit): a
         // Stop chosen meanwhile set .stopping and sent the power button;
         // marking it paused over that left Stop waiting on a guest frozen
         // by the pause. The guest is let go again so it can shut down.
         guard case .running = state else {
             _ = try? await sendQMPCommand("cont", arguments: nil)
-            return
+            return false
         }
         state = .paused
         appendConsole("Guest House: VM paused.\n")
+        return true
     }
 
-    func resumeVM() async throws {
+    /// `settingClock` false: the caller sets the guest's clock itself and
+    /// says so if it can't (SleepCoordinator, after a wake).
+    func resumeVM(settingClock: Bool = true) async throws {
         guard case .paused = state else { return }
+        // Not during a save or a restore point (2026-12-09, tenth audit
+        // #1.13): Resume in the row of a paused machine being saved sent
+        // `cont` into the save, and "is running again" was followed by
+        // "is saved". Shut Down already waits for both (VMSession).
+        if savingTask != nil {
+            throw AVMError.refused("\(machineName) is being saved, and turns off when that's done.")
+        }
+        if takingRestorePoint {
+            throw AVMError.refused("\(machineName) is saving a restore point. Next: choose Resume again when that's done.")
+        }
         try await sendQMPCommand("cont", arguments: nil)
         state = .running
         appendConsole("Guest House: VM resumed.\n")
+        // THE CLOCK AFTER A PAUSE (2026-12-09, tenth audit #1.3): the
+        // guest's clock stopped while it was paused, and only a start, a
+        // carried-on session and the Mac's wake set it. A machine resumed
+        // from the user's own Pause, or from a pause for a full disk, kept
+        // the time it was paused at: Daniel's report of 2026-11-26, by the
+        // two ways the fix for it didn't reach. An older loop's verdict is
+        // out of date from here (#1.8).
+        clockLoopGeneration += 1
+        if settingClock, installCompleteAtStart,
+           let guest = activeConfiguration?.guestOS, guest != .macOS {
+            if clockAtStartLoops == 0 {
+                Task { [weak self] in _ = await self?.setGuestClockAfterWake() }
+            } else {
+                // 2026-12-09, review of the tenth audit's fixes: the start's
+                // wait is trusted with this Resume's clock, but it stops at
+                // its own five minutes. With the agent not answering yet and
+                // that limit near, the clock stayed at the time of the pause
+                // and nothing tried again. The wait pays this back if it
+                // ends unset (setGuestClockOnceItAnswers).
+                clockOwedAfterStartWait = true
+            }
+        }
         // Keys the keyboard for Windows still holds (2026-11-09, third audit
         // of the day #23): a pause QEMU began itself (a guest sleep, a disk
         // error) refused their key-ups, and Windows repeated them after.
@@ -2230,7 +2332,8 @@ final class VMManager: ObservableObject {
         let handle = try FileHandle(forReadingFrom: file)
         defer { try? handle.close() }
         guard let guestHandle = try await openGuestFile(target, mode: "wb") else {
-            throw AVMError.qmpCommandFailed("couldn't make \(target)")
+            avmLog("copyToGuest: the agent opened no file at \(target)")
+            throw AVMError.qmpCommandFailed("the machine couldn't make the file")
         }
         do {
             while let data = try handle.read(upToCount: Self.sendChunk), !data.isEmpty {
@@ -2350,8 +2453,8 @@ final class VMManager: ObservableObject {
                         // of its own coming (2026-10-29, sixth audit).
                         let readers = (self.screenReadersOnMedia ?? configuration.windowsScreenReaders).map(\.displayName)
                         let afterSetup = readers.isEmpty
-                            ? "Windows will not speak on its own. When Setup is done, enter Windows and press Control Command Return to turn on Narrator."
-                            : "Windows doesn't speak while it installs; \(readers.joined(separator: " or ")) talks once Windows signs in. If nothing talks then, enter Windows and press Control Command Return to turn on Narrator."
+                            ? "Windows will not speak on its own. When Setup is done, enter Windows and press Control-Command-Return to turn on Narrator."
+                            : "Windows doesn't speak while it installs; \(readers.joined(separator: " or ")) talks once Windows signs in. If nothing talks then, enter Windows and press Control-Command-Return to turn on Narrator."
                         self.appendConsole("Guest House: Windows Setup is underway and will restart the virtual machine a few times. This takes a while. \(afterSetup)\n")
                         Announcer.shared.announce(
                             "Windows Setup is underway and will restart the virtual machine a few times. This takes a while. \(afterSetup)",
@@ -2365,14 +2468,14 @@ final class VMManager: ObservableObject {
                     lastProgress = Date()
                     let minutes = Int(Date().timeIntervalSince(watchStart) / 60)
                     await MainActor.run {
-                        Announcer.shared.announce("Windows is still installing, \(minutes) minutes so far.", tone: .info)
+                        Announcer.shared.announce("Windows is still installing, \(minutes) minutes so far.", tone: .info, progress: true)
                     }
                 }
                 if !announcedSlow, Date().timeIntervalSince(watchStart) > 75 * 60 {
                     announcedSlow = true
                     avmLog("installWatchdog: no marker after 75 minutes")
                     await MainActor.run {
-                        Announcer.shared.announce("Windows Setup hasn't reached its installing stage after 75 minutes; it's probably stopped on a screen with a question or an error. Next: enter Windows and turn on Narrator with Control Command Return to hear it, or report the problem from the Help menu.", tone: .failure)
+                        Announcer.shared.announce("Windows Setup hasn't reached its installing stage after 75 minutes; it's probably stopped on a screen with a question or an error. Next: enter Windows and turn on Narrator with Control-Command-Return to hear it, or choose Help, then Report a Problem.", tone: .failure)
                     }
                 }
 
@@ -2435,7 +2538,7 @@ final class VMManager: ObservableObject {
                     runningMinutes += 1
                     if runningMinutes % Int(Self.installProgressInterval / 60) == 0 {
                         await MainActor.run {
-                            Announcer.shared.announce("\(guest) is still installing, \(runningMinutes) minutes so far.", tone: .info)
+                            Announcer.shared.announce("\(guest) is still installing, \(runningMinutes) minutes so far.", tone: .info, progress: true)
                         }
                     }
                 case .paused:
@@ -2472,7 +2575,7 @@ final class VMManager: ObservableObject {
                             self.forceStopVM()
                             self.appendConsole("Guest House: \(guest)'s installer stopped with an error. Its logs are on the virtual machine's UNATTEND disk.\n")
                             Announcer.shared.announce(
-                                "\(guest)'s install stopped with an error, and Guest House turned the virtual machine off. Next: press Start to try the install again. If it stops again, report it with the diagnostic log.",
+                                "\(guest)'s install stopped with an error, and Guest House turned the virtual machine off. Next: press Start to try the install again. If it stops again, choose Help, then Report a Problem.",
                                 tone: .failure
                             )
                             // AVMFAIL.TAG is NOT removed here: QEMU may still
@@ -2500,7 +2603,7 @@ final class VMManager: ObservableObject {
                     await MainActor.run {
                         self.appendConsole("Guest House: \(guest)'s install seems to have stopped: nothing has changed for 15 minutes.\n")
                         Announcer.shared.announce(
-                            "\(guest)'s install seems to have stopped. Nothing has changed for 15 minutes. Next: save the diagnostic log from the File menu, then stop the virtual machine and start it again.",
+                            "\(guest)'s install seems to have stopped. Nothing has changed for 15 minutes. Next: choose Help, then Report a Problem, to send the details. Then shut the virtual machine down, or use Force Stop if it doesn't shut down, and start it again.",
                             tone: .failure
                         )
                     }
@@ -2509,7 +2612,6 @@ final class VMManager: ObservableObject {
         }
     }
 
-    /// Cancel the install watchdog.
     /// The watchdog's log line for one sample (InstallWedgeSignature).
     nonisolated private func logWedge(_ reading: InstallWedgeSignature.Reading, cpu: Double?, phase: String) {
         switch reading {
@@ -2527,6 +2629,7 @@ final class VMManager: ObservableObject {
         }
     }
 
+    /// Cancel the install watchdog.
     private func stopInstallWatchdog() {
         installWatchdogTask?.cancel()
         installWatchdogTask = nil
@@ -3205,22 +3308,33 @@ final class VMManager: ObservableObject {
         // to the user's Desktop.
         let errHandle = errPipe.fileHandleForReading
         let gate = StderrGate()
+        let microphoneScan = MicrophoneMarkerScan()
         errHandle.readabilityHandler = { handle in
             let data = handle.availableData
             guard !data.isEmpty else {
                 // End of file: QEMU has gone. Foundation keeps calling a
                 // handler that is still set at EOF, so it clears itself
-                // (2026-10-25, code audit) rather than spin until cleanUp(),
-                // which may never come for a manager that was dropped.
+                // (2026-10-25, code audit) rather than spin until cleanUp()
+                // clears it. (2026-12-09, tenth audit: this said cleanUp
+                // "may never come for a manager that was dropped", which
+                // can't happen: the tasks below name the manager, so this
+                // handler holds it for as long as QEMU's stderr is open.)
                 handle.readabilityHandler = nil
                 return
+            }
+            // The microphone's line first, in the bytes as they came
+            // (2026-12-09, tenth audit #1.12): looked for after the gate
+            // below, a line the gate dropped or the read cut in two was
+            // missed.
+            if microphoneScan.sees(data) {
+                let seen = Date()
+                Task { @MainActor [weak self] in self?.microphoneWithoutSource(seenAt: seen) }
             }
             if let raw = String(data: data, encoding: .utf8), let kept = QEMUStderrNoise.filter(raw).kept, let text = gate.admit(kept) {
                 avmLog("QEMU stderr: \(text)")
                 Task { @MainActor [weak self] in
                     self?.appendConsole("QEMU: \(text)")
                     if text.contains("usb-camera:") { self?.announceCamera(text) }
-                    if text.contains(MicrophoneOffWatch.marker) { self?.microphoneWithoutSource(text) }
                 }
             }
         }
@@ -3244,6 +3358,14 @@ final class VMManager: ObservableObject {
         qemuProcess = process
         qemuStartedAt = Date()
         microphoneWatch = MicrophoneOffWatch()
+        guestRestartedAt = nil
+        carriedOnSavedSession = false
+        guestClockWasSetThisRun = false
+        clockOwedAfterStartWait = false
+        // A new run of QEMU logs the agent's refusals afresh (2026-12-09,
+        // review of the tenth audit's fixes; see agentCall).
+        lastAgentRefusalLogged = nil
+        lastAgentRefusalLoggedAt = nil
         avmLog("launchQEMU: QEMU process started, pid=\(process.processIdentifier)")
         appendConsole("Guest House: QEMU process started (pid \(process.processIdentifier)).\n")
     }
@@ -3297,7 +3419,9 @@ final class VMManager: ObservableObject {
             }
             handleUbuntuInstallEnd(ubuntuEnd)
         } else if wasRunning {
-            let msg = "QEMU exited with code \(exitCode). Details are in Guest House's diagnostic log."
+            // 2026-12-09, WCAG audit W4, F19: shown in the Status area, so in
+            // the user's words; the log line above has the exit in QEMU's.
+            let msg = "\(machineName) stopped unexpectedly, with code \(exitCode). Details are in the diagnostic log."
             state = .error(msg)
             avmLog("handleQEMUProcessExit: UNEXPECTED death while running — state -> error, announcing")
             appendConsole("Guest House: \(msg)\n")
@@ -3305,18 +3429,18 @@ final class VMManager: ObservableObject {
             // for a blind user — the machine just vanishes. Interrupt with
             // sound + system voice regardless of which app is frontmost.
             Announcer.shared.announce(
-                "\(machineName) stopped unexpectedly.",
+                "\(machineName) stopped unexpectedly. Next: start it again. If it happens again, choose Help, then Report a Problem.",
                 tone: .failure
             )
         } else if userStopped, savingTask == nil {
             // A crash while shutting down (2026-10-29, sixth audit) was said
             // as "has shut down", with the success sound. Not after a save's
             // own quit (seventh audit): the state is saved either way.
-            let msg = "QEMU exited with code \(exitCode) while shutting down. Details are in Guest House's diagnostic log."
+            let msg = "\(machineName) stopped unexpectedly while it was shutting down, with code \(exitCode). Details are in the diagnostic log."
             state = .error(msg)
             avmLog("handleQEMUProcessExit: nonzero exit while shutting down — state -> error, announcing")
             appendConsole("Guest House: \(msg)\n")
-            Announcer.shared.announce("\(machineName) stopped unexpectedly while it was shutting down.", tone: .failure)
+            Announcer.shared.announce("\(machineName) stopped unexpectedly while it was shutting down. Next: start it once to check it's well.", tone: .failure)
         } else {
             state = .stopped
             avmLog("handleQEMUProcessExit: nonzero exit while not running — state -> stopped, no announcement")
@@ -3392,7 +3516,7 @@ final class VMManager: ObservableObject {
             avmLog("handleUbuntuInstallEnd: AVMFAIL.TAG present — \(guest)'s installer reported an error")
             appendConsole("Guest House: \(guest)'s installer stopped with an error. Its logs are on the virtual machine's UNATTEND disk.\n")
             Announcer.shared.announce(
-                "\(guest)'s install stopped with an error, and the virtual machine turned off. Next: press Start to try the install again. If it stops again, report it with the diagnostic log.",
+                "\(guest)'s install stopped with an error, and the virtual machine turned off. Next: press Start to try the install again. If it stops again, choose Help, then Report a Problem.",
                 tone: .failure
             )
             clearUbuntuFailureMarker(runtimeDir: runtimeDir)
@@ -3705,7 +3829,7 @@ final class VMManager: ObservableObject {
         let name = configuration.name
         let cannot = {
             avmLog("startOverInterruptedSetup: specialize was interrupted and the install can't start over here")
-            Announcer.shared.announce("Windows Setup in \(name) was stopped part way through a step Windows usually can't repeat. If Windows doesn't finish setting up, stop \(name), then choose Reinstall Windows in its Settings.", tone: .failure)
+            Announcer.shared.announce("Windows Setup in \(name) was stopped part way through a step Windows usually can't repeat. Next: if Windows doesn't finish setting up, shut \(name) down, then choose Reinstall Windows in its Settings.", tone: .failure)
         }
         guard mtools(["mdir", "-i", "IMG", "::autounattend.xml"], runtimeDir: runtimeDir)?.status == 0,
               fm.fileExists(atPath: runtimeDir.appendingPathComponent("install-avm.iso").path) else {
@@ -3759,7 +3883,7 @@ final class VMManager: ObservableObject {
             Announcer.shared.announce("Guest House saved a restore point called Fresh install, so you can return to a new Windows from Settings at any time.", tone: .info)
         } catch {
             avmLog("saveFreshInstallRestorePoint: \(error.localizedDescription)")
-            Announcer.shared.announce("Guest House couldn't save the Fresh install restore point. Reason: \(error.localizedDescription)", tone: .failure)
+            Announcer.shared.announce("Guest House couldn't save the Fresh install restore point. Reason: \(Self.restorePointFailureWords(error, machine: configuration.name))", tone: .failure)
         }
     }
 
@@ -3793,11 +3917,23 @@ final class VMManager: ObservableObject {
                 try? await RestorePoints.delete(old, vmDirectory: runtimeDir)
             }
             appendConsole("Guest House: Saved this week's automatic restore point.\n")
-            Announcer.shared.announce("Guest House saved this week's automatic restore point, so this week's updates can be undone from Settings.", tone: .info)
+            Announcer.shared.announce("Guest House saved this week's automatic restore point, so this week's updates can be undone from Settings.", tone: .info, routine: true)
         } catch {
             avmLog("saveWeeklyRestorePoint: \(error.localizedDescription)")
-            Announcer.shared.announce("Guest House couldn't save this week's automatic restore point. Reason: \(error.localizedDescription)", tone: .failure)
+            Announcer.shared.announce("Guest House couldn't save this week's automatic restore point. Reason: \(Self.restorePointFailureWords(error, machine: configuration.name))", tone: .failure)
         }
+    }
+
+    /// Why an automatic restore point wasn't saved, and one next step.
+    /// 2026-12-09, review of the tenth audit's fixes: "Next: free some space
+    /// on your Mac" followed every reason, a disk in use or a drive that
+    /// can't be written to among them, and a reason that carries its own
+    /// next step (RestorePoints.whyNotWritten) was given a second one.
+    /// Space is named only when the reason is a full drive.
+    private static func restorePointFailureWords(_ error: Error, machine: String) -> String {
+        let full = error.localizedDescription.contains("is full")
+        return reasonSentence(error, next: (full ? "free some space on your Mac, or " : "")
+            + "save one yourself in \(machine)'s Settings, under Startup and Recovery.")
     }
 
     /// The answer file on the UNATTEND volume holds the local account's
@@ -4039,8 +4175,8 @@ final class VMManager: ObservableObject {
         try await sendRawQMPCommand(commandString)
         // Asynchronous events share this socket and can arrive ahead of
         // the reply: RESET after system_reset, DEVICE_DELETED after a
-        // USB device_del. There is no event reader (see
-        // beginQMPEventMonitoring), so skip event lines here, or the
+        // USB device_del. There is no event reader (see "QMP events: no
+        // reader" below), so skip event lines here, or the
         // next command would read the wrong line as its reply.
         // (2026-09-12, USB helper increment 1b.)
         var responseData = try await readQMPLine(timeout: timeout)
@@ -4048,6 +4184,15 @@ final class VMManager: ObservableObject {
             let object = try? JSONSerialization.jsonObject(with: responseData) as? [String: Any]
             if let eventName = object?["event"] as? String {
                 avmLog("sendQMPCommand(\(execute)): skipped event \(eventName)")
+                // The guest restarted (2026-12-09, tenth audit #3.5), at the
+                // time QEMU gives for it: this line may be read long after.
+                if eventName == "RESET" {
+                    let stamp = object?["timestamp"] as? [String: Any]
+                    let seconds = (stamp?["seconds"] as? NSNumber)?.doubleValue
+                    let micro = (stamp?["microseconds"] as? NSNumber)?.doubleValue ?? 0
+                    let when = seconds.map { Date(timeIntervalSince1970: $0 + micro / 1_000_000) } ?? Date()
+                    guestRestartedAt = max(guestRestartedAt ?? when, min(when, Date()))
+                }
             } else if let id = object?["id"] as? String, id == commandID {
                 break
             } else {
@@ -4057,7 +4202,10 @@ final class VMManager: ObservableObject {
         }
 
         if let errorResponse = try? JSONDecoder().decode(QMPError.self, from: responseData) {
-            throw AVMError.qmpCommandFailed(errorResponse.error.desc)
+            // QEMU's own words, here for the log (2026-12-09, WCAG audit W4):
+            // what is said of this error no longer carries them.
+            avmLog("sendQMPCommand(\(execute)): QEMU refused: \(errorResponse.error.desc)")
+            throw AVMError.qmpCommandFailed(errorResponse.error.desc, fromMachine: .qemu)
         }
 
         // The whole reply, nested as QEMU sent it (2026-10-27): the decoder
@@ -4147,79 +4295,38 @@ final class VMManager: ObservableObject {
         }
     }
 
-    // MARK: - QMP Event Monitoring
-
-    private func beginQMPEventMonitoring() {
-        // Intentionally a no-op: a separate background reader on the same QMP fd
-        // would race readQMPLine in sendQMPCommand and steal command responses
-        // (which desynced the protocol and broke the boot keypress sends). The
-        // single-reader model lives in sendQMPCommand. Async events (RESET etc.)
-        // are not surfaced live; install progress is detected via disk growth.
-        // (Next phase: a single dedicated QMP reader that demuxes events vs.
-        // command responses would restore live event handling safely.)
-        //
-        // CONSEQUENCE (noted 2026-07-26): handleQMPLine below therefore has NO
-        // CALLERS. It reads like live event handling and is not. Left in place
-        // deliberately as the shape the future demuxing reader will use, but do
-        // not mistake it for running code — same trap as KeyboardInterceptor
-        // (Handoff 18 §1), caught here before it could mislead anyone.
-    }
-
-    @MainActor
-    private func handleQMPLine(_ data: Data) {
-        guard let event = try? JSONDecoder().decode(QMPEvent.self, from: data) else { return }
-        avmLog("QMP event: \(event.event)")
-        appendConsole("Guest House: QMP event: \(event.event)\n")
-        switch event.event {
-        case "SHUTDOWN":
-            appendConsole("Guest House: Guest issued a shutdown.\n")
-        case "RESET":
-            appendConsole("Guest House: VM reset (rebooting).\n")
-        case "POWERDOWN":
-            appendConsole("Guest House: Guest requested power-down.\n")
-        case "SUSPEND":
-            if case .running = state { state = .paused }
-        case "RESUME":
-            // Never runs (see beginQMPEventMonitoring). 0.4.42 let held keys
-            // go here too; resumeVM is where that happens (fourth audit of
-            // 2026-11-09 #6).
-            if case .paused = state { state = .running }
-        case "GUEST_PANICKED":
-            state = .error("The guest OS encountered a fatal error (GUEST_PANICKED).")
-        default:
-            break
-        }
-    }
+    // MARK: - QMP events: no reader
+    //
+    // Guest House has no QMP event reader. A separate background reader on
+    // the same QMP fd would race readQMPLine in sendQMPCommand and steal
+    // command responses (which desynced the protocol and broke the boot
+    // keypress sends). The single-reader model lives in sendQMPCommand:
+    // events (RESET, DEVICE_DELETED and the rest) are read, logged and
+    // skipped there when they arrive ahead of a command's reply, so nothing
+    // hears of one until the next command is sent. A pause QEMU makes
+    // itself is found by the disk watch's poll, and install progress by
+    // disk growth. (Next phase: a single dedicated QMP reader that demuxes
+    // events from command responses would restore live event handling
+    // safely.)
+    // (2026-12-09, tenth audit, dead code: beginQMPEventMonitoring, which
+    // did nothing, and handleQMPLine, which had no callers and read like
+    // live event handling, are gone; this note was theirs.)
 
     // MARK: - Disk Image Creation
 
     func createDiskImage(at path: String, sizeGB: Int) async throws {
-        guard let imgURL = bundledBinaryURL(named: "qemu-img") else {
+        guard bundledBinaryURL(named: "qemu-img") != nil else {
             throw AVMError.binaryNotFound("qemu-img")
         }
-        let process = Process()
-        process.executableURL = imgURL
-        process.arguments = ["create", "-f", "qcow2", path, "\(sizeGB)G"]
-
-        if let resourcePath = Bundle.main.resourcePath {
-            process.environment = ProcessInfo.processInfo.environment.merging([
-                "DYLD_LIBRARY_PATH": resourcePath
-            ]) { _, new in new }
-        }
-
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError  = pipe
-
-        try process.run()
-        process.waitUntilExit()
-
-        let output = String(
-            data: pipe.fileHandleForReading.readDataToEndOfFile(),
-            encoding: .utf8
-        ) ?? ""
-        if process.terminationStatus != 0 {
-            throw AVMError.diskCreationFailed(output)
+        // Off the main thread, its output read before the wait (2026-12-09,
+        // tenth audit #1.21), as every other qemu-img call is
+        // (RestorePoints.qemuImgStatus): this one held the main actor while
+        // qemu-img ran, and waited for it to exit before reading its pipe.
+        let (status, output) = await RestorePoints.qemuImgStatus(["create", "-f", "qcow2", path, "\(sizeGB)G"])
+        if status != 0 {
+            // qemu-img's own words, for the log (2026-12-09, WCAG audit W4).
+            avmLog("createDiskImage: qemu-img create failed (status \(status)): \(output)")
+            throw AVMError.diskCreationFailed("The machine's disk couldn't be made. Details are in the diagnostic log.")
         }
         appendConsole("Guest House: Created disk image at \(path) (\(sizeGB) GB).\n")
     }
@@ -4242,34 +4349,25 @@ final class VMManager: ObservableObject {
     /// new virtual size, or this throws. The caller saves the new size to the
     /// configuration only after this returns.
     ///
-    /// Windows still sees the old drive C until the user extends it into the
-    /// new space. Guest House's answer file puts drive C last, with no recovery
-    /// partition after it, so that is one PowerShell command inside Windows.
-    /// Guest House cannot run it from the Mac.
+    /// Windows still sees the old drive C until it is extended into the new
+    /// space. Guest House's answer file puts drive C last, with no recovery
+    /// partition after it, and since 2026-11-03 the next Start extends it
+    /// through the guest agent (finishDiskChanges, MachineDrives.swift). A
+    /// Linux machine's layout differs by distribution, so that stays a step
+    /// for the user. (2026-12-09, tenth audit: this said Guest House could
+    /// not run it from the Mac.)
     func growDiskImage(at path: String, toGB newSizeGB: Int) async throws {
-        guard let imgURL = bundledBinaryURL(named: "qemu-img") else {
+        guard bundledBinaryURL(named: "qemu-img") != nil else {
             throw AVMError.binaryNotFound("qemu-img")
         }
 
-        func runQemuImg(_ arguments: [String]) throws -> (status: Int32, output: String) {
-            let process = Process()
-            process.executableURL = imgURL
-            process.arguments = arguments
-            if let resourcePath = Bundle.main.resourcePath {
-                process.environment = ProcessInfo.processInfo.environment.merging([
-                    "DYLD_LIBRARY_PATH": resourcePath
-                ]) { _, new in new }
-            }
-            let pipe = Pipe()
-            process.standardOutput = pipe
-            process.standardError  = pipe
-            try process.run()
-            process.waitUntilExit()
-            let output = String(
-                data: pipe.fileHandleForReading.readDataToEndOfFile(),
-                encoding: .utf8
-            ) ?? ""
-            return (process.terminationStatus, output)
+        // Off the main thread, its output read before the wait (2026-12-09,
+        // tenth audit #1.21): `info` lists every snapshot, and a list long
+        // enough to fill the pipe would have hung Settings' Save for good,
+        // as the wait for qemu-img to exit came before the read.
+        func runQemuImg(_ arguments: [String]) async -> (status: Int32, output: String) {
+            let (status, output) = await RestorePoints.qemuImgStatus(arguments)
+            return (status, output)
         }
 
         func failure(_ message: String) -> NSError {
@@ -4278,13 +4376,13 @@ final class VMManager: ObservableObject {
         }
 
         AVMLog.write("Guest House: growDiskImage - resizing to \(newSizeGB) GB.")
-        let resize = try runQemuImg(["resize", "-f", "qcow2", path, "\(newSizeGB)G"])
+        let resize = await runQemuImg(["resize", "-f", "qcow2", path, "\(newSizeGB)G"])
         guard resize.status == 0 else {
             AVMLog.write("Guest House: growDiskImage - qemu-img resize FAILED (status \(resize.status)): \(resize.output)")
             throw failure("The disk could not be resized. \(resize.output)")
         }
 
-        let info = try runQemuImg(["info", "--output=json", "-f", "qcow2", path])
+        let info = await runQemuImg(["info", "--output=json", "-f", "qcow2", path])
         let expectedBytes = Int64(newSizeGB) * 1024 * 1024 * 1024
         var reportedBytes: Int64? = nil
         if info.status == 0,
@@ -4302,10 +4400,6 @@ final class VMManager: ObservableObject {
         appendConsole("Guest House: Grew disk image at \(path) to \(newSizeGB) GB.\n")
     }
 
-    // MARK: - USB redirection (helper increment 1b, 2026-09-12)
-
-    /// Socket file name for one redirected root port. Lives in the VM's
-    /// socket dir next to qmp.sock; QEMU listens, the root helper dials.
     // MARK: - Private socket directory (2026-10-25, security audit)
 
     /// /tmp/avm-<uid>/<uuid>, made owner-only, and checked every start.
@@ -4343,7 +4437,7 @@ final class VMManager: ObservableObject {
                 avmLog("privateSocketDirectory: not using \(candidate): \(error.localizedDescription)")
             }
         }
-        guard let root else { throw failure ?? AVMError.socketDirectoryUnsafe("Guest House could not make its private folder.") }
+        guard let root else { throw failure ?? AVMError.socketDirectoryUnsafe("Guest House could not make its private folder. Next: restart the Mac, then try again. If it happens again, choose Help, then Report a Problem.") }
         if root != usual, socketRootInUse != root {
             avmLog("privateSocketDirectory: \(usual) isn't this user's; the sockets go under \(root) for this run")
         }
@@ -4360,16 +4454,20 @@ final class VMManager: ObservableObject {
     /// Makes one level of the private folder, or proves it is ours.
     private static func makePrivateFolder(_ path: String, uid: uid_t) throws {
         if mkdir(path, 0o700) != 0 && errno != EEXIST {
-            throw AVMError.socketDirectoryUnsafe("Guest House could not make its private folder \(path): \(String(cString: strerror(errno))).")
+            // The path and the system's words to the log, not to speech
+            // (2026-12-09, WCAG audit W4, W9).
+            avmLog("privateSocketDirectory: mkdir \(path) failed: \(String(cString: strerror(errno)))")
+            throw AVMError.socketDirectoryUnsafe("Guest House could not make its private folder. Next: restart the Mac, then try again. If it happens again, choose Help, then Report a Problem.")
         }
         var info = stat()
         guard lstat(path, &info) == 0 else {
-            throw AVMError.socketDirectoryUnsafe("Guest House could not check its private folder \(path).")
+            avmLog("privateSocketDirectory: lstat \(path) failed: \(String(cString: strerror(errno)))")
+            throw AVMError.socketDirectoryUnsafe("Guest House could not check its private folder. Next: restart the Mac, then try again. If it happens again, choose Help, then Report a Problem.")
         }
         let isDirectory = (info.st_mode & S_IFMT) == S_IFDIR
         guard isDirectory, info.st_uid == uid, info.st_mode & 0o077 == 0 else {
             avmLog("privateSocketDirectory: refusing \(path): directory \(isDirectory), owner \(info.st_uid), mode \(String(info.st_mode & 0o777, radix: 8))")
-            throw AVMError.socketDirectoryUnsafe("Guest House's private folder \(path) belongs to someone else or can be opened by other accounts on this Mac, so Guest House won't start the virtual machine with it. Next: restart the Mac, which empties that folder, then try again. If it happens again, another account on this Mac may be interfering; report it.")
+            throw AVMError.socketDirectoryUnsafe("Guest House's private folder belongs to someone else or can be opened by other accounts on this Mac, so Guest House won't start the virtual machine with it. Next: restart the Mac, which empties that folder, then try again. If it happens again, another account on this Mac may be interfering: choose Help, then Report a Problem.")
         }
     }
 
@@ -4383,6 +4481,10 @@ final class VMManager: ObservableObject {
         QEMUOption.value(path)
     }
 
+    // MARK: - USB redirection (helper increment 1b, 2026-09-12)
+
+    /// Socket file name for one redirected root port. Lives in the VM's
+    /// socket dir next to qmp.sock; QEMU listens, the root helper dials.
     static func usbRedirSocketName(port: Int) -> String {
         "usbredir-\(port).sock"
     }
@@ -4530,29 +4632,6 @@ final class VMManager: ObservableObject {
         avmLog("detachHIDBridge: port \(port) cleared")
     }
 
-    // MARK: - Snapshots via QMP
-
-    func listSnapshots() async throws -> [[String: Any]] {
-        let result = try await sendQMPCommand("query-block-snapshots", arguments: nil)
-        return (result as? [[String: Any]]) ?? []
-    }
-
-    func createSnapshot(name: String) async throws {
-        try await sendQMPCommand(
-            "blockdev-snapshot-internal-sync",
-            arguments: ["device": "disk0", "name": name]
-        )
-        appendConsole("Guest House: Snapshot \"\(name)\" created.\n")
-    }
-
-    func deleteSnapshot(name: String) async throws {
-        try await sendQMPCommand(
-            "blockdev-snapshot-delete-internal-sync",
-            arguments: ["device": "disk0", "name": name]
-        )
-        appendConsole("Guest House: Snapshot \"\(name)\" deleted.\n")
-    }
-
     // MARK: - Cleanup
 
     /// A process whose parent is gone (2026-10-28, code review): the
@@ -4601,8 +4680,6 @@ final class VMManager: ObservableObject {
             }
         }
         qmpConnected = false
-        qmpReadSource?.cancel()
-        qmpReadSource = nil
         try? qmpSocket?.close()
         qmpSocket = nil
         qemuStdErrPipe?.fileHandleForReading.readabilityHandler = nil
@@ -4685,6 +4762,22 @@ final class VMManager: ObservableObject {
 
 // MARK: - Error Types
 
+/// Whose words a refused command's text is (2026-12-09, review of the tenth
+/// audit's fixes): Guest House's own, or the machine's, and then QEMU's or
+/// the guest agent's when the thrower knows which. Written `true` and
+/// `false` where only "the machine's or not" is known, as it was when this
+/// was a Bool, so those callers and every pattern that ignores it stand.
+nonisolated enum MachineWordsSource: ExpressibleByBooleanLiteral, Equatable, Sendable {
+    /// Guest House's own words, said as they are (`false`).
+    case guestHouse
+    /// The machine's, from QEMU or the agent, not known which (`true`).
+    case machine
+    case qemu
+    case agent
+
+    init(booleanLiteral value: Bool) { self = value ? .machine : .guestHouse }
+}
+
 enum AVMError: LocalizedError {
     case vmAlreadyRunning
     case binaryNotFound(String)
@@ -4697,7 +4790,13 @@ enum AVMError: LocalizedError {
     case qmpReadFailed
     case qmpWriteFailed
     case qmpEncodingFailed
-    case qmpCommandFailed(String)
+    /// `fromMachine` (2026-12-09, WCAG audit W4, 3.3.1): the text is QEMU's
+    /// or the guest agent's own, kept whole for the code that reads it and
+    /// for the log, and never said; without it, the text is Guest House's
+    /// own words and is said as it is. `true` and `false` still say that
+    /// much; `.qemu` and `.agent` also say which of the two it was
+    /// (MachineWordsSource).
+    case qmpCommandFailed(String, fromMachine: MachineWordsSource = false)
     /// A refusal in the user's words (2026-10-28, fifth audit): its
     /// description is the message itself, with no "QMP command failed".
     case refused(String)
@@ -4713,33 +4812,102 @@ enum AVMError: LocalizedError {
             return message
         case .storageMissing(let message):
             return message
+        // 2026-12-09, WCAG audit W4 (3.3.1, 3.3.3): these are said and shown,
+        // so they are in the user's words. They named QMP, swtpm, QEMU and a
+        // path inside the app; QEMU's own error text followed "QMP command
+        // failed:". The technical words are in the log, written where each
+        // is thrown.
         case .vmAlreadyRunning:
-            return "A VM is already running. Stop it before starting a new one."
+            return "This machine is already running, or its last run hasn't finished ending."
         case .binaryNotFound(let name):
-            return "\(name) was not found in Guest House.app/Contents/Resources."
+            return "Part of Guest House is missing: \(Self.partInWords(name)). Install Guest House again."
         case .qemuLaunchFailed:
-            return "QEMU failed to start as a child process."
+            return "The machine's engine didn't start."
         case .swtpmDidNotStart:
-            return "swtpm failed to create its control socket within the timeout."
+            return "The machine's security chip, the TPM, didn't start in time."
         case .qmpConnectionFailed:
-            return "Could not connect to QEMU's QMP socket after 10 seconds."
+            return "The machine didn't answer Guest House within 10 seconds of starting."
         case .qmpNotConnected:
-            return "QMP is not connected."
+            return "Guest House has no connection to the machine."
         case .qmpTimeout:
-            return "Timed out waiting for a QMP response."
+            return "The machine took too long to answer."
         case .qmpSocketClosed:
-            return "The QMP socket was closed unexpectedly."
+            return "The machine closed its connection to Guest House."
         case .qmpReadFailed:
-            return "A read error occurred on the QMP socket."
+            return "Guest House couldn't talk to the machine."
         case .qmpWriteFailed:
-            return "A write error occurred on the QMP socket."
+            return "Guest House couldn't talk to the machine."
         case .qmpEncodingFailed:
-            return "Failed to encode a QMP command as UTF-8 JSON."
-        case .qmpCommandFailed(let desc):
-            return "QMP command failed: \(desc)"
-        case .diskCreationFailed(let output):
-            return "QEMU disk image creation failed: \(output)"
+            return "Guest House couldn't send the command."
+        case .qmpCommandFailed(let desc, let source):
+            return source == .guestHouse ? Self.sentence(desc) : Self.plainWords(forMachineText: desc, from: source)
+        case .diskCreationFailed(let words):
+            return words
         }
+    }
+
+    /// A bundled file's name as the part it is (WCAG audit W4, W9): file
+    /// names such as qemu-img aren't words a voice can say.
+    nonisolated private static func partInWords(_ name: String) -> String {
+        switch name {
+        case "qemu-system-aarch64": return "the engine that runs machines"
+        case "qemu-img": return "the tool that makes and checks disks"
+        case "virtio/viostor": return "a disk driver for Windows"
+        default: return name.hasPrefix("Secure Boot") ? "the Secure Boot files" : "a file it needs (\(name))"
+        }
+    }
+
+    /// Guest House's own words as a sentence: a capital, and a full stop.
+    nonisolated private static func sentence(_ words: String) -> String {
+        // A program's name is no use aloud; WindowsApps reads the words
+        // themselves ("took too long in the guest"), so they stay as thrown.
+        if words.hasSuffix("took too long in the guest") { return "A command took too long in the machine." }
+        guard let first = words.first else { return "The machine refused the command." }
+        var out = first.uppercased() + String(words.dropFirst())
+        if let last = out.last, !".!?".contains(last) { out += "." }
+        return out
+    }
+
+    /// QEMU's or the guest agent's own error text, as a sentence for the
+    /// user. The cases known are said plainly; any other gets one general
+    /// sentence and where to find and send the details.
+    /// `source` (2026-12-09, review of the tenth audit's fixes): the same
+    /// words mean different things from the two. "No space left on device"
+    /// from QEMU is the Mac's drive, and from the agent it is the machine's
+    /// own disk, which was said as "the disk the machine is kept on" and
+    /// sent the user to free space on the Mac; Windows' words for a full
+    /// disk got the general sentence; and a file handle the agent no longer
+    /// knows was said as an agent too old. With no source given, the words
+    /// are as they were.
+    nonisolated static func plainWords(forMachineText raw: String, from source: MachineWordsSource = .machine) -> String {
+        let text = raw.lowercased()
+        if source == .agent, text.contains("no space left") || text.contains("not enough space") {
+            return "The machine's own disk is full."
+        }
+        if text.contains("no space left") {
+            return "The disk the machine is kept on is full."
+        }
+        if text.contains("permission denied") || text.contains("operation not permitted") || text.contains("access is denied") {
+            return "The machine didn't allow it."
+        }
+        if source == .agent, text.contains("handle"), text.contains("has not been found") {
+            return "The machine lost track of the file it was working on; Guest House's agent in it may have restarted."
+        }
+        if text.contains("has not been found") || text.contains("has been disabled") {
+            return "Guest House's agent in the machine is too old for this, or isn't allowed to do it."
+        }
+        if text.contains("no such file") || text.contains("cannot find the") {
+            return "A file it needed wasn't there."
+        }
+        return "The machine refused the command. Details are in the diagnostic log. To send it, choose Help, then Report a Problem."
+    }
+
+    /// An error's words as they were before they were made plain: QEMU's or
+    /// the agent's own for a refused command, for the log and for code that
+    /// looks for words in them.
+    nonisolated static func rawWords(of error: Error) -> String {
+        if case AVMError.qmpCommandFailed(let desc, _) = error { return desc }
+        return error.localizedDescription
     }
 }
 
@@ -4760,11 +4928,14 @@ extension VMManager {
     @discardableResult
     func setGuestClock(timeout: TimeInterval = 4) async -> Bool {
         guard let path = guestAgentSocketPath else { return false }
-        let command = GuestAgent.setTimeCommand()
         do {
-            let replies = try await GuestAgent.call([command], socketPath: path, timeout: timeout)
+            // The Mac's time as it is when the command is sent (2026-12-09,
+            // tenth audit #1.7): read here, it was up to 25 seconds old by
+            // the time a slow agent had answered the sync.
+            let replies = try await GuestAgent.call(socketPath: path, timeout: timeout, making: { return [GuestAgent.setTimeCommand()] })
             let ok = replies.first?.contains(#""return""#) == true
             AVMLog.write("Guest House: GuestAgent — set the guest clock: \(ok ? "done" : replies.first ?? "no reply")")
+            if ok { guestClockWasSetThisRun = true }
             return ok
         } catch {
             AVMLog.write("Guest House: GuestAgent — couldn't set the guest clock (\(error.localizedDescription)); Windows will correct it at its next time sync.")
@@ -4786,8 +4957,23 @@ extension VMManager {
     /// At a start: waits up to 5 minutes for the agent to answer (Windows
     /// takes a minute or so to start it), quietly, then sets the clock.
     func setGuestClockOnceItAnswers(within limit: TimeInterval = 300) async {
-        let deadline = Date().addingTimeInterval(limit)
+        clockAtStartLoops += 1
+        defer {
+            clockAtStartLoops -= 1
+            if clockAtStartLoops == 0 { clockOwedAfterStartWait = false }
+        }
+        var deadline = Date().addingTimeInterval(limit)
         while Date() < deadline {
+            // A pause doesn't end the wait (2026-12-09, tenth audit #1.11):
+            // Pause in the minute before Windows' agent answered, then
+            // Resume, and the start's clock was never set. The time spent
+            // paused doesn't count toward the limit.
+            if state == .paused {
+                let began = Date()
+                try? await Task.sleep(for: .seconds(2))
+                deadline.addTimeInterval(Date().timeIntervalSince(began))
+                continue
+            }
             guard state == .running else { return }
             if await guestAgentAnswers() {
                 if await setGuestClock(timeout: 10) { return }
@@ -4795,22 +4981,56 @@ extension VMManager {
             try? await Task.sleep(for: .seconds(10))
         }
         AVMLog.write("Guest House: GuestAgent — no answer in \(Int(limit)) seconds after the start, so the clock wasn't set")
+        // A Resume that left its clock to this wait gets its own two
+        // minutes (2026-12-09, review of the tenth audit's fixes; resumeVM).
+        // Begun once this has returned, so the count above is back to zero.
+        if clockOwedAfterStartWait, state == .running {
+            Task { [weak self] in _ = await self?.setGuestClockAfterWake() }
+        }
     }
 
+    /// How a patient clock set ended.
+    enum GuestClockOutcome {
+        case set
+        /// Not in the time given, or the machine stopped running.
+        case notSet
+        /// A newer try began (a later wake or Resume), so this one stood
+        /// down with nothing to report.
+        case superseded
+    }
+
+    /// True if the clock was set. For callers that say nothing either way.
     func setGuestClockAfterWake(within limit: TimeInterval = 120) async -> Bool {
-        let deadline = Date().addingTimeInterval(limit)
+        await setGuestClockPatiently(within: limit) == .set
+    }
+
+    /// After a wake, a Resume or a carried-on session: tries until the
+    /// clock is set, for `limit` seconds.
+    func setGuestClockPatiently(within limit: TimeInterval = 120) async -> GuestClockOutcome {
+        // One at a time (2026-12-09, tenth audit #1.8): a loop from one wake
+        // that hadn't succeeded made one more try after the next wake, found
+        // its two minutes long gone, and "clock couldn't be set" was said
+        // while the new wake's loop had only begun. A loop that isn't the
+        // newest stands down. And the limit is counted in time the Mac was
+        // awake, so a sleep doesn't use it up.
+        clockLoopGeneration += 1
+        let mine = clockLoopGeneration
+        let clock = SuspendingClock()
+        let deadline = clock.now + .seconds(limit)
         var tries = 0
         while true {
             tries += 1
             if await setGuestClock(timeout: 10) {
                 if tries > 1 { AVMLog.write("Guest House: GuestAgent — the clock was set at try \(tries) after the wake") }
-                return true
+                return .set
             }
-            guard state == .running, Date() < deadline else {
+            guard clockLoopGeneration == mine else { return .superseded }
+            guard state == .running, clock.now < deadline else {
                 AVMLog.write("Guest House: GuestAgent — the clock couldn't be set in \(Int(limit)) seconds after the wake (\(tries) tries)")
-                return false
+                return .notSet
             }
             try? await Task.sleep(for: .seconds(10))
+            guard clockLoopGeneration == mine else { return .superseded }
         }
     }
 }
@@ -4877,7 +5097,8 @@ extension VMManager {
         guard let disk = blocks.first(where: { $0["device"] as? String == "disk0" }),
               let inserted = disk["inserted"] as? [String: Any],
               let node = inserted["node-name"] as? String else {
-            throw AVMError.qmpCommandFailed("QEMU didn't say where the machine's disk is")
+            avmLog("diskNodeName: query-block named no node for disk0")
+            throw AVMError.qmpCommandFailed("Guest House couldn't find the machine's disk")
         }
         return node
     }
@@ -4916,11 +5137,16 @@ extension VMManager {
             // reset the loaded machine and deleted the saved state.
             let jobs = try await sendQMPCommand("query-jobs", arguments: nil, timeout: TimeInterval(limit.components.seconds)) as? [[String: Any]] ?? []
             guard let job = jobs.first(where: { $0["id"] as? String == id }) else {
-                throw AVMError.qmpCommandFailed("QEMU lost track of the \(command) job")
+                avmLog("runQMPJob(\(command)): QEMU's list of jobs no longer has \(id)")
+                throw AVMError.qmpCommandFailed("the machine lost track of the work it was doing")
             }
             if job["status"] as? String == "concluded" {
                 dismissed = await dismissQMPJobNow(id, timeout: TimeInterval(limit.components.seconds))
-                if let error = job["error"] as? String { throw AVMError.qmpCommandFailed(error) }
+                if let error = job["error"] as? String {
+                    // QEMU's own words, for the log (WCAG audit W4).
+                    avmLog("runQMPJob(\(command)): the job ended with QEMU's error: \(error)")
+                    throw AVMError.qmpCommandFailed(error, fromMachine: .qemu)
+                }
                 return
             }
             if clock.now > deadline {
@@ -4937,7 +5163,8 @@ extension VMManager {
                         break
                     }
                 }
-                throw AVMError.qmpCommandFailed("\(command) took longer than \(limit)")
+                avmLog("runQMPJob(\(command)): took longer than \(limit); cancelled")
+                throw AVMError.qmpCommandFailed("the machine took too long over it, so Guest House stopped waiting")
             }
         }
     }
@@ -4952,11 +5179,6 @@ extension VMManager {
         }
     }
 
-    /// Jobs left behind by failed or cut-short runQMPJobs, dismissed once
-    /// they've concluded (2026-11-08, fourth audit #8). Only jobs whose
-    /// runQMPJob has ended are listed, so a poller's own job is never taken;
-    /// a query with no answer keeps the list for next time (2026-11-09, fifth
-    /// audit #21: it was read as "job gone"). Quiet when QEMU is gone.
     /// Waits, at most `limit` seconds, for a job of this name to leave
     /// running (2026-11-09, third audit of the day #15). QEMU answers
     /// query-jobs only once the load or save lets it, so a query that
@@ -4987,6 +5209,11 @@ extension VMManager {
         return nil
     }
 
+    /// Jobs left behind by failed or cut-short runQMPJobs, dismissed once
+    /// they've concluded (2026-11-08, fourth audit #8). Only jobs whose
+    /// runQMPJob has ended are listed, so a poller's own job is never taken;
+    /// a query with no answer keeps the list for next time (2026-11-09, fifth
+    /// audit #21: it was read as "job gone"). Quiet when QEMU is gone.
     func dismissFinishedQMPJobs() async {
         guard !qmpJobsToDismiss.isEmpty,
               let jobs = (try? await sendQMPCommand("query-jobs", arguments: nil, timeout: 5)) as? [[String: Any]] else { return }
@@ -5006,9 +5233,9 @@ extension VMManager {
     func createRunningRestorePoint(label: String) async throws -> RestorePoint {
         // Its own words (2026-10-29, sixth audit): "QMP command failed" was
         // said, during a save as at any other time.
-        if isSaving { throw AVMError.refused("\(machineName) is being saved, so it can't take a restore point now.") }
+        if isSaving { throw AVMError.refused("\(machineName) is being saved, so it can't save a restore point now. Next: try again when it's saved.") }
         guard canSaveState, let configuration = activeConfiguration, let runtimeDir = vmRuntimeDir else {
-            throw AVMError.refused("\(machineName) can't take a restore point while it runs.")
+            throw AVMError.refused("\(machineName) can't save a restore point while it runs. Next: shut it down, then save one in its Settings, under Startup and Recovery.")
         }
         try Self.checkRoomForMemory(of: configuration, in: runtimeDir, for: "a restore point")
         takingRestorePoint = true
@@ -5097,7 +5324,7 @@ extension VMManager {
         // Said (2026-10-29, seventh audit): Save during a restore point did
         // nothing, without a word.
         if takingRestorePoint {
-            Announcer.shared.announce("\(machineName) is taking a restore point, so it can't be saved right now. Try again when that's done.", tone: .info)
+            Announcer.shared.announce("\(machineName) is saving a restore point, so it can't be saved right now. Next: try again when that's done.", tone: .info)
             return false
         }
         guard canSaveState else { return false }
@@ -5244,7 +5471,7 @@ extension VMManager {
                     Announcer.shared.announce("\(guest) is saved, though it was turned off as the save ended. Start it to carry on where you left it.", tone: .success)
                     return true
                 }
-                Announcer.shared.announce("\(guest) was turned off before its save finished, so the session wasn't saved. Its disk is as it was when it stopped.", tone: .failure)
+                Announcer.shared.announce("\(guest) was turned off before its save finished, so the session wasn't saved. Its disk is as it was when it stopped. Next: start it; it starts as after a power cut.", tone: .failure)
             }
             // A save QEMU finished after Guest House gave up would be carried on
             // over newer work at a later Start; it goes now.
@@ -5266,7 +5493,7 @@ extension VMManager {
             // announced by handleQEMUProcessExit; "still running" would be
             // untrue (2026-10-28, the crash-during-save test).
             if state == .running || state == .paused {
-                Announcer.shared.announce("\(guest) couldn't be saved, so it's still \(state == .paused ? "paused; choose Resume to carry on" : "running"). Reason: \(error.localizedDescription)", tone: .failure)
+                Announcer.shared.announce("\(guest) couldn't be saved, so it's still \(state == .paused ? "paused; choose Resume to carry on" : "running"). Reason: \(error.localizedDescription) Next: try Save again, or shut it down instead.", tone: .failure)
             }
             return false
         }
@@ -5442,7 +5669,7 @@ extension VMManager {
                     }
                 }
                 guard guestRuns || state != .starting else {
-                    throw AVMError.refused("\(guest) couldn't carry on from where it was saved, and couldn't start fresh either. Reason: QEMU didn't let the machine run after the failed load (\(error.localizedDescription)). Next: try Start again. If it fails again, save the diagnostic log and report the problem.")
+                    throw AVMError.refused("\(guest) couldn't carry on from where it was saved, and couldn't start fresh either. Reason: the machine wouldn't run after its saved session failed to load. Next: try Start again. If it fails again, choose Help, then Report a Problem.")
                 }
                 Announcer.shared.announce("\(guest) couldn't carry on from where it was saved, so it's starting fresh. Anything that wasn't saved inside \(guest) is lost. Reason: \(error.localizedDescription)", tone: .failure)
             }
@@ -5599,7 +5826,7 @@ extension VMManager {
             // Guest House held gigabytes and had to be force-quit (2026-11-08).
             _ = try await agentCall(["execute": "guest-file-close", "arguments": ["handle": handle]])
             leakedGuestHandles.remove(handle)
-        } catch AVMError.qmpCommandFailed(let why) where why.contains("has not been found") {
+        } catch AVMError.qmpCommandFailed(let why, _) where why.contains("has not been found") {
             leakedGuestHandles.remove(handle)
         } catch {
             if leakedGuestHandles.insert(handle).inserted {
@@ -5621,21 +5848,33 @@ extension VMManager {
 
     /// One guest-agent command; its "return", or throws its error.
     func agentCall(_ command: [String: Any], timeout: TimeInterval = 10) async throws -> Any? {
-        guard let path = guestAgentSocketPath else { throw AVMError.qmpCommandFailed("no guest agent") }
+        guard let path = guestAgentSocketPath else { throw AVMError.qmpCommandFailed("Guest House has no agent to talk to in this machine") }
         let data = try JSONSerialization.data(withJSONObject: command)
         let line = String(decoding: data, as: UTF8.self)
         let reply = try await GuestAgent.call([line], socketPath: path, timeout: timeout).first ?? ""
         let object = try JSONSerialization.jsonObject(with: Data(reply.utf8)) as? [String: Any]
         if let error = object?["error"] as? [String: Any] {
-            throw AVMError.qmpCommandFailed(error["desc"] as? String ?? "the guest agent refused")
+            // The agent's own words, for the log (2026-12-09, WCAG audit W4):
+            // what is said of this error no longer carries them. Once for
+            // the same words in a row: "no such file" is an ordinary answer
+            // to a look for a file, and some looks repeat.
+            // Again after ten minutes, and in each new run of QEMU
+            // (2026-12-09, review of the tenth audit's fixes): written once
+            // and never again, a refusal that went on for days (the helper
+            // files' "Access is denied" of 2026-11-18) had its own words in
+            // the log one time, and they were gone when the log rolled over.
+            let desc = error["desc"] as? String
+            let now = Date()
+            if let desc, desc != lastAgentRefusalLogged || now.timeIntervalSince(lastAgentRefusalLoggedAt ?? .distantPast) >= 600 {
+                lastAgentRefusalLogged = desc
+                lastAgentRefusalLoggedAt = now
+                avmLog("agentCall(\(command["execute"] as? String ?? "?")): the agent refused: \(desc)")
+            }
+            throw AVMError.qmpCommandFailed(desc ?? "Guest House's agent in the machine refused", fromMachine: desc != nil ? .agent : .guestHouse)
         }
         return object?["return"]
     }
 
-    /// Runs a program in the guest, waiting at most `limit`; its output.
-    /// Runs a program in the guest, waiting at most `limit`; its output.
-    /// `input` goes to its standard input (a password for chpasswd, never
-    /// on a command line, 2026-10-28).
     /// A Mac file name as a Windows one: the characters Windows forbids
     /// become "-", no trailing dots or spaces, no device names (CON, NUL…).
     nonisolated static func windowsFileName(_ name: String) -> String {
@@ -5652,12 +5891,16 @@ extension VMManager {
         return out
     }
 
+    /// Runs a program in the guest, waiting at most `limit`; its output.
+    /// `input` goes to its standard input (a password for chpasswd, never
+    /// on a command line, 2026-10-28).
     func agentRun(_ program: String, _ args: [String], limit: Duration = .seconds(300), input: String? = nil) async throws -> String {
         var arguments: [String: Any] = ["path": program, "arg": args, "capture-output": true]
         if let input { arguments["input-data"] = Data(input.utf8).base64EncodedString() }
         let started = try await agentCall(["execute": "guest-exec", "arguments": arguments])
         guard let pid = (started as? [String: Any])?["pid"] as? Int else {
-            throw AVMError.qmpCommandFailed("the guest didn't start \(program)")
+            avmLog("agentRun: the agent gave no process for \(program)")
+            throw AVMError.qmpCommandFailed("the machine didn't run the command Guest House sent")
         }
         // A clock that stops while the Mac sleeps (2026-11-05, second audit):
         // SleepCoordinator pauses the guest then, and a continuous clock ran the
@@ -5693,7 +5936,8 @@ extension VMManager {
     private func agentWrite(_ file: URL, to guestPath: String) async throws {
         let data = try Data(contentsOf: file)
         guard let handle = try await openGuestFile(guestPath, mode: "wb") else {
-            throw AVMError.qmpCommandFailed("the guest couldn't make \(guestPath)")
+            avmLog("agentWrite: the agent opened no file at \(guestPath)")
+            throw AVMError.qmpCommandFailed("the machine couldn't make a file Guest House sent")
         }
         try await writeToGuestFile(handle, data, timeout: 30)
         try await closeGuestFile(handle)
@@ -5704,7 +5948,7 @@ extension VMManager {
         let guest = configuration.name
         guard await waitForGuestAgent(limit: Self.diskSwitchLimit) else {
             avmLog("diskSwitch: the guest agent never answered; still pending")
-            Announcer.shared.announce("Guest House couldn't turn on Save with open apps yet: \(guest)'s guest agent didn't answer. It tries again at the next Start.", tone: .info)
+            Announcer.shared.announce("Guest House couldn't turn on Save with Open Apps yet: Guest House's agent in \(guest) didn't answer. It tries again at the next Start.", tone: .info)
             return
         }
         do {
@@ -5723,7 +5967,7 @@ extension VMManager {
                 avmLog("diskSwitch: pnputil said: \(installed.replacingOccurrences(of: "\r\n", with: " | "))")
                 let service = try await agentRun("reg.exe", ["query", "HKLM\\SYSTEM\\CurrentControlSet\\Services\\viostor", "/v", "Start"])
                 guard service.contains("0x0") else {
-                    throw AVMError.qmpCommandFailed("Windows didn't set the virtio disk driver to load at start-up")
+                    throw AVMError.qmpCommandFailed("Windows didn't set its new disk driver to load at start-up")
                 }
             } else {
                 let script = """
@@ -5746,18 +5990,18 @@ extension VMManager {
                 guard out.contains("avm-virtio-ready") else {
                     // Not the guest's words, which are logged above (2026-11-10,
                     // fourth audit of 2026-11-09 #21).
-                    throw AVMError.qmpCommandFailed("the setup in the machine didn't finish; its words are in Guest House's log.")
+                    throw AVMError.qmpCommandFailed("the setup in the machine didn't finish. Details are in the diagnostic log.")
                 }
             }
         } catch {
             avmLog("diskSwitch: failed: \(error.localizedDescription)")
-            Announcer.shared.announce("Guest House couldn't turn on Save with open apps for \(guest). Nothing was changed. Reason: \(error.localizedDescription)", tone: .failure)
+            Announcer.shared.announce("Guest House couldn't turn on Save with Open Apps for \(guest). Nothing was changed. Reason: \(error.localizedDescription) Next: choose Turn On Save with Open Apps again in its Settings.", tone: .failure)
             diskSwitchResult = "failed"
             return
         }
         storeDiskSwitch(configuration, bus: "virtio", step: "firstBoot")
         avmLog("diskSwitch: ready; the next Start uses the virtio disk")
-        Announcer.shared.announce("\(guest) is ready for Save with open apps. It turns on the next time \(guest) starts: shut it down and start it again when it suits you.", tone: .success)
+        Announcer.shared.announce("\(guest) is ready for Save with Open Apps. It turns on the next time \(guest) starts: shut it down and start it again when it suits you.", tone: .success)
     }
 
     private func watchFirstVirtioStart(configuration: VMConfiguration) async {
@@ -5792,12 +6036,12 @@ extension VMManager {
         UsageCounts.note(.sendFile)   // fork-only-line
         let machine = machineName
         guard state == .running, let configuration = activeConfiguration else {
-            Announcer.shared.announce("\(machine) isn't running, so nothing was sent.", tone: .failure)
+            Announcer.shared.announce("\(machine) isn't running, so nothing was sent. Next: start it, then send the file again.", tone: .failure)
             return false
         }
         let name = file.lastPathComponent
         guard let size = (try? FileManager.default.attributesOfItem(atPath: file.path)[.size] as? NSNumber)?.int64Value else {
-            Announcer.shared.announce("Guest House can't read \(name), so nothing was sent.", tone: .failure)
+            Announcer.shared.announce("Guest House can't read \(name), so nothing was sent. Next: check that the file is still there and that you can open it, then send it again.", tone: .failure)
             return false
         }
         Announcer.shared.announce("Sending \(name) to \(machine).", tone: .info)
@@ -5872,7 +6116,7 @@ extension VMManager {
                     let tenth = size > 50_000_000 ? sent * 10 / max(size, 1) : 0
                     if tenth > lastTenth, tenth < 10 {
                         lastTenth = tenth
-                        if !Announcer.isHoldingRoutineLines { Announcer.shared.announce("Sending \(name), \(tenth * 10) percent.", tone: .info) }
+                        if !Announcer.isHoldingRoutineLines { Announcer.shared.announce("Sending \(name), \(tenth * 10) percent.", tone: .info, progress: true) }
                     }
                 }
                 try await closeGuestFile(guestHandle)
@@ -5892,11 +6136,14 @@ extension VMManager {
             // A refusal is said as it is, with its own Next (sixth audit).
             if case AVMError.refused(let message) = error {
                 Announcer.shared.announce("\(name) wasn't sent to \(machine). \(message)", tone: .failure)
-            } else if Self.mayNeedRepair(runningGuestOS), error.localizedDescription.contains("Permission denied") {
+            } else if Self.mayNeedRepair(runningGuestOS), AVMError.rawWords(of: error).contains("Permission denied") {
                 // An install from before 0.4.19, its agent confined by SELinux (2026-10-31).
                 Announcer.shared.announce("\(name) wasn't sent to \(machine): \(machine) was installed by an older Guest House. Next: choose Virtual Machine, Repair \(machine) for Guest House.", tone: .failure)
             } else {
-                Announcer.shared.announce("\(name) wasn't sent to \(machine). Reason: \(error.localizedDescription) Next: check \(machine) has finished starting, then try again.", tone: .failure)
+                // 2026-12-09, review of the tenth audit's fixes: a full
+                // disk in the machine gets the step that mends it.
+                let fullInside = error.localizedDescription.contains("own disk is full") || AVMError.rawWords(of: error).contains("its disk may be full")
+                Announcer.shared.announce("\(name) wasn't sent to \(machine). Reason: \(error.localizedDescription) Next: \(fullInside ? "free some space in \(machine), then send it again." : "check \(machine) has finished starting, then try again.")", tone: .failure)
             }
             return false
         }
@@ -5913,7 +6160,7 @@ extension VMManager {
         let opened: Any?
         do {
             opened = try await openGuestFile(path, mode: "r")
-        } catch AVMError.qmpCommandFailed(_) {
+        } catch AVMError.qmpCommandFailed(_, _) {
             return false
         }
         guard let handle = opened as? Int else { return false }
@@ -5940,8 +6187,8 @@ extension VMManager {
             var heardDrives = false
             while !Task.isCancelled {
                 // The pause check every ten seconds (2026-11-09, fourth audit
-                // of the day #6): Guest House reads no QMP events (handleQMPLine has
-                // no callers), so this poll is how a pause QEMU makes itself
+                // of the day #6): Guest House reads no QMP events as they
+                // come, so this poll is how a pause QEMU makes itself
                 // is seen, and once a minute left up to 60 seconds of
                 // "Running" over a frozen machine, typed keys going nowhere.
                 try? await Task.sleep(for: .seconds(10))
@@ -5980,7 +6227,21 @@ extension VMManager {
                     self.state = .paused
                     // A drive that's gone, or a disk that's full (2026-11-05,
                     // second audit: QEMU now pauses on every disk error).
-                    let gone = self.activeConfiguration?.storageIsMissing == true
+                    // Asked off the main thread (2026-12-09, tenth audit
+                    // #1.21): this is the moment a share may have gone
+                    // without unmounting, and the look for its folder held
+                    // the main thread, and so speech, for the mount's timeout.
+                    var gone = false
+                    if let folder = self.activeConfiguration?.storageFolderPath {
+                        let volume = self.activeConfiguration?.storageVolumeUUID
+                        gone = await Task.detached { () -> Bool in
+                            var isDirectory: ObjCBool = false
+                            let resolved = VMConfiguration.resolvedStoragePath(folder, volumeUUID: volume)
+                            return !(FileManager.default.fileExists(atPath: resolved, isDirectory: &isDirectory) && isDirectory.boolValue)
+                        }.value
+                        // Force-stopped during that wait: nothing to say.
+                        guard !Task.isCancelled, self.state == .paused else { continue }
+                    }
                     // Not full, so a damaged disk or a failing drive (2026-11-08,
                     // fourth audit #9): with rerror=stop a read error pauses too,
                     // and it was called "full" whatever the free space.
@@ -6089,37 +6350,88 @@ extension VMManager {
         }
         guard !added.isEmpty else { return }
         let list = ListFormatter.localizedString(byJoining: added)
-        Announcer.shared.announce("\(machine) can print to your Mac's \(added.count == 1 ? "printer" : "printers") \(list). In \(machine) \(added.count == 1 ? "it's" : "they're") named with (Mac) at the end.", tone: .success)
+        Announcer.shared.announce("\(machine) can print to your Mac's \(added.count == 1 ? "printer" : "printers") \(list). In \(machine) \(added.count == 1 ? "it's" : "they're") named with the word Mac at the end.", tone: .success)
     }
 }
 
 // MARK: - The Mac's camera in the machine (2026-10-27; Guest House's QEMU usb-camera)
 
 extension VMManager {
-    /// Says what QEMU's camera reports: the camera light is something a
-    /// VoiceOver user can't see, so on and off are spoken too.
     /// Something in the guest opened a microphone this machine has no
     /// source for (2026-12-08: a Zoom meeting in Windows heard nothing).
-    func microphoneWithoutSource(_ text: String) {
+    /// `seenAt`: when QEMU's line about it was read.
+    func microphoneWithoutSource(seenAt: Date) {
         // Windows only: Linux's sound server opens the microphone by itself
         // when the desktop starts (Debian, 2:20 after the start in
         // --test-microphone-off), which can't be told from a recording.
+        // Installed only (2026-12-09, tenth audit #1.12): "shut it down,
+        // open its Settings" is no advice for the middle of Windows Setup.
         guard let configuration = activeConfiguration, configuration.guestOS == .windows,
-              let started = qemuStartedAt else { return }
-        guard microphoneWatch.shouldSpeak(text, secondsSinceStart: Date().timeIntervalSince(started),
-                                          microphoneShared: configuration.sharesMicrophone) else { return }
-        avmLog("microphone: \(configuration.name) tried to record with the Mac's microphone not shared; said so")
-        Announcer.shared.announce(MicrophoneOffWatch.words(machine: configuration.name, guest: configuration.guestOS.displayName), tone: .failure)
+              installCompleteAtStart, !configuration.sharesMicrophone, !microphoneWatch.spoken,
+              let started = qemuStartedAt, let process = qemuProcess else { return }
+        // Before anything is asked: the start's own line, and the boot's.
+        // A saved session carried on has no boot (2026-12-09, the two cases
+        // first left open): only QEMU's own line, in its first seconds, is
+        // passed over, so a meeting joined a minute after a resume is
+        // still noticed.
+        let quietTime = carriedOnSavedSession ? MicrophoneOffWatch.quietAfterResume : MicrophoneOffWatch.quietAfterStart
+        guard seenAt.timeIntervalSince(started) >= quietTime else { return }
+        let carriedOn = carriedOnSavedSession
+        // Not Windows' own boot (tenth audit #3.5): its sound set-up opens
+        // the microphone once, with nothing recording, and it does that
+        // after a restart inside a run too. Guest House learns of a restart
+        // only from the reply to its next QMP command, so one is sent
+        // first; QEMU's answer brings any RESET waiting with it.
+        Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.sendQMPCommand("query-status", arguments: nil)
+            // Still this run of QEMU, after that wait.
+            guard self.qemuProcess === process, let configuration = self.activeConfiguration else { return }
+            var quiet = MicrophoneOffWatch.secondsSinceBoot(line: seenAt, started: started, lastRestart: self.guestRestartedAt)
+            if carriedOn, self.guestRestartedAt == nil { quiet = max(quiet, MicrophoneOffWatch.quietAfterStart) }
+            guard quiet >= MicrophoneOffWatch.quietAfterStart else { return }
+            // How long Windows' services have been up: a boot that takes
+            // longer than the two minutes (updates being applied, a busy
+            // Mac) opens the microphone as every boot does, when its sound
+            // service starts, later than the two minutes allow for. Guest
+            // House's agent is a service that starts with it (in the test
+            // boots the agent answered two seconds before the microphone
+            // was opened), so the agent's own age says how long ago that
+            // was. With no answer from the agent, Windows is taken to be
+            // still starting for ten minutes from the boot, and to be up
+            // after that.
+            let servicesUp = await self.windowsServicesUpFor()
+            guard self.qemuProcess === process, let configuration = self.activeConfiguration else { return }
+            guard MicrophoneOffWatch.pastBoot(servicesUpFor: servicesUp, secondsSinceBoot: quiet + Date().timeIntervalSince(seenAt)) else {
+                avmLog("microphone: opened \(Int(quiet)) s after the boot began, with Windows' services up for \(servicesUp.map { "\(Int($0)) s" } ?? "no answer"); taken for the boot's own")
+                return
+            }
+            guard self.microphoneWatch.shouldSpeak(MicrophoneOffWatch.marker, secondsSinceStart: quiet,
+                                                   microphoneShared: configuration.sharesMicrophone) else { return }
+            avmLog("microphone: \(configuration.name) tried to record with the Mac's microphone not shared; said so")
+            Announcer.shared.announce(MicrophoneOffWatch.words(machine: configuration.name, guest: configuration.guestOS.displayName), tone: .failure)
+        }
     }
 
+    /// Seconds since Guest House's agent, a Windows service, started in
+    /// this boot; nil when the agent doesn't answer or says something else.
+    private func windowsServicesUpFor() async -> TimeInterval? {
+        let asked = "[int]((Get-Date) - (Get-Process -Name qemu-ga | Sort-Object StartTime | Select-Object -First 1).StartTime).TotalSeconds"
+        guard let out = try? await agentRun("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", asked], limit: .seconds(30)),
+              let seconds = TimeInterval(out.trimmingCharacters(in: .whitespacesAndNewlines)), seconds >= 0 else { return nil }
+        return seconds
+    }
+
+    /// Says what QEMU's camera reports: the camera light is something a
+    /// VoiceOver user can't see, so on and off are spoken too.
     func announceCamera(_ text: String) {
         let machine = activeConfiguration?.name ?? "The machine"
         if text.contains("camera access was not allowed") {
             Announcer.shared.announce("\(machine) can't use your Mac's camera: macOS hasn't allowed Guest House to. Turn on Guest House in System Settings, Privacy and Security, Camera, then quit and reopen Guest House.", tone: .failure)
         } else if text.contains("the Mac has no camera") {
-            Announcer.shared.announce("\(machine) asked for the camera, but your Mac has no camera connected.", tone: .failure)
+            Announcer.shared.announce("\(machine) asked for the camera, but your Mac has no camera connected. Next: connect a camera, then try again in \(machine).", tone: .failure)
         } else if text.contains("could not be opened") {
-            Announcer.shared.announce("\(machine) couldn't open your Mac's camera. Another app may be using it.", tone: .failure)
+            Announcer.shared.announce("\(machine) couldn't open your Mac's camera. Another app may be using it. Next: quit the other app, then try again in \(machine).", tone: .failure)
         } else if text.contains("camera is off") {
             Announcer.shared.announce("\(machine) stopped using your Mac's camera.", tone: .info)
         } else if text.contains(") is on at") {

@@ -154,7 +154,11 @@ final class LinuxISODownloader: NSObject, ObservableObject {
         case .downloading:
             guard expected > 0 else { return "\(distribution.title): \(Self.size(received)) so far." }
             return "\(distribution.title): \(Int(Double(received) / Double(expected) * 100)) percent, \(Self.size(received)) of \(Self.size(expected))."
-        case .verifying: return "Checking \(distribution.title)'s installer against its published checksum."
+        // 2026-12-09, WCAG audit F19 and words 9 (3.1.3, 3.1.5): in this
+        // file "checksum" is said in plain words, or explained where it
+        // stays, and a file's name is shown and not spoken: a synthesizer
+        // read "ubuntu-26.04-desktop-arm64.iso" piece by piece.
+        case .verifying: return "Checking that \(distribution.title)'s installer arrived undamaged."
         case .finished(let url): return "Ready: \(url.lastPathComponent)."
         case .failed(let message): return message
         case .idle: return ""
@@ -235,12 +239,12 @@ final class LinuxISODownloader: NSObject, ObservableObject {
             throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "Its folder lists no installer."])
         }
         guard let sumsName = Self.matches(distribution.checksumPattern(for: name), in: listing).max(by: { $0.compare($1, options: .numeric) == .orderedAscending }) else {
-            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "Its folder lists no checksums."])
+            throw CocoaError(.fileNoSuchFile, userInfo: [NSLocalizedDescriptionKey: "Its maker's server lists no checksum, the number a download is checked by."])
         }
         let sums = try await Self.text(at: folder.appendingPathComponent(sumsName))
         try Task.checkCancellation()
         guard let hash = Self.hash(of: name, in: sums) else {
-            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "Its checksum list has no line for \(name)."])
+            throw CocoaError(.fileReadCorruptFile, userInfo: [NSLocalizedDescriptionKey: "Its maker's list of checksums, the numbers a download is checked by, has no line for \(name)."])
         }
         fileName = name
         expectedHash = hash
@@ -258,7 +262,7 @@ final class LinuxISODownloader: NSObject, ObservableObject {
         self.task = task
         phase = .downloading
         resumes = 0
-        Announcer.shared.announce("Downloading \(name) from \(folder.host ?? "its maker"). Guest House says how far along it is every 10 percent.", tone: .info)
+        Announcer.shared.announce("Downloading \(distribution.title)'s installer from \(folder.host ?? "its maker"). Guest House says how far along it is every 10 percent.", tone: .info)
         task.resume()
     }
 
@@ -310,7 +314,7 @@ final class LinuxISODownloader: NSObject, ObservableObject {
         let tenth = Int(Double(bytes) / Double(total) * 10)
         if tenth > lastTenth, tenth < 10 {
             lastTenth = tenth
-            Announcer.shared.announce(spokenProgress, tone: .info)
+            Announcer.shared.announce(spokenProgress, tone: .info, progress: true)
         }
     }
 
@@ -342,7 +346,7 @@ final class LinuxISODownloader: NSObject, ObservableObject {
             return
         }
         guard let temporary else {
-            fail("The \(distribution.title) download stopped. Reason: \(error ?? "unknown") Try again.")
+            fail("The \(distribution.title) download stopped. Reason: \(error ?? "unknown") Next: try the download again.")
             return
         }
         let destination = Self.downloads.appendingPathComponent(fileName)
@@ -351,7 +355,7 @@ final class LinuxISODownloader: NSObject, ObservableObject {
             // #18): the file already there may be the user's.
             if FileManager.default.fileExists(atPath: destination.path) {
                 try FileManager.default.trashItem(at: destination, resultingItemURL: nil)
-                Announcer.shared.announce("The earlier \(fileName) is in the Trash.", tone: .info)
+                Announcer.shared.announce("The earlier copy of the \(distribution.title) installer in Downloads is in the Trash.", tone: .info)
             }
             try FileManager.default.moveItem(at: temporary, to: destination)
         } catch {
@@ -384,24 +388,24 @@ final class LinuxISODownloader: NSObject, ObservableObject {
                 AVMLog.write("Linux download: the copy in Downloads didn't match; downloading it again")
                 do {
                     try FileManager.default.trashItem(at: file, resultingItemURL: nil)
-                    Announcer.shared.announce("\(file.lastPathComponent) in Downloads didn't match the checksum, so Guest House moved it to the Trash and is downloading it again.", tone: .info)
+                    Announcer.shared.announce("The \(distribution.title) installer that was in Downloads is damaged or incomplete, so Guest House moved it to the Trash and is downloading it again.", tone: .info)
                 } catch {
-                    fail("\(file.lastPathComponent) in Downloads didn't match the checksum \(distribution.title) publishes, and Guest House couldn't move it to the Trash. Reason: \(error.localizedDescription) Next: move or rename it, then try again.")
+                    fail("\(file.lastPathComponent) in Downloads is damaged or incomplete: it doesn't match the checksum, a number \(distribution.title) publishes to check the file by. Guest House couldn't move it to the Trash. Reason: \(error.localizedDescription) Next: move or rename it, then try again.")
                     return
                 }
                 phase = .finding
                 job = Task {
-                    do { try await find() } catch { guard !Task.isCancelled else { return }; fail("Guest House couldn't download \(distribution.title). Reason: \(error.localizedDescription)") }
+                    do { try await find() } catch { guard !Task.isCancelled else { return }; fail("Guest House couldn't download \(distribution.title). Reason: \(error.localizedDescription) Next: try the download again.") }
                 }
             } else {
                 try? FileManager.default.removeItem(at: file)
-                fail("\(file.lastPathComponent) didn't match the checksum \(distribution.title) publishes, so Guest House deleted it. Try the download again.")
+                fail("\(file.lastPathComponent) arrived damaged or incomplete: it didn't match the checksum, a number \(distribution.title) publishes to check the file by. Guest House deleted it. Next: try the download again.")
             }
             return
         }
         phase = .finished(file)
         AVMLog.write("Linux download: \(file.lastPathComponent) matches the SHA-256 published beside it")
-        Announcer.shared.announce("\(distribution.title) is downloaded, and its checksum shows it arrived undamaged: \(file.lastPathComponent), in Downloads. It's chosen as the installer.", tone: .success)
+        Announcer.shared.announce("\(distribution.title) is downloaded and checked: it arrived undamaged. It's in Downloads, and chosen as the installer.", tone: .success)
         onReady?(file)
     }
 }
@@ -449,14 +453,24 @@ struct LinuxDownloadView: View {
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): scrolls when it is
+        // taller than the screen has room for, with the buttons kept in
+        // view (SheetScroll, at the end of this file).
+        SheetScroll(minWidth: 480) {
             Text("Download Linux")
-                .font(.title)
+                .font(TextSize.font(.title))
                 .accessibilityAddTraits(.isHeader)
-            Text("Guest House downloads the installer from the distribution's own server, says how far along it is every 10 percent, checks it against the checksum the distribution publishes, and chooses it as the installer. It's saved in Downloads.")
-                .foregroundStyle(.secondary)
+            // 2026-12-09, WCAG audit F1 (1.4.6): the text's own colour, not
+            // grey. F19 (3.1.3): "distribution" said in plain words once,
+            // and "checksum" as what it is for.
+            Text("Choose a Linux distribution: a version of Linux, such as Ubuntu or Fedora. Guest House downloads its installer from its maker's own server, says how far along it is every 10 percent, checks that it arrived undamaged, and chooses it as the installer. It's saved in Downloads.")
                 .fixedSize(horizontal: false, vertical: true)
 
+            // 2026-12-09, WCAG audit F5 (3.3.2, 2.4.6): the group's name,
+            // shown. Hidden from VoiceOver, which has it from the group.
+            Text("Distribution to download")
+                .font(TextSize.font(.headline))
+                .accessibilityHidden(true)
             Picker("Distribution to download", selection: $choice) {
                 ForEach(LinuxISODownloader.Distribution.allCases) { distribution in
                     Text(distribution.title).tag(distribution)
@@ -468,19 +482,27 @@ struct LinuxDownloadView: View {
             .labelsHidden()
             .disabled(downloader.isBusy)
             Text(choice.detail)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .font(TextSize.font(.callout))
                 .fixedSize(horizontal: false, vertical: true)
 
             status
-
-            HStack {
-                Spacer()
-                buttons
-            }
+        } buttons: {
+            buttons
         }
-        .padding(28)
-        .frame(minWidth: 480)
+    }
+
+    /// Asks before a download is thrown away (2026-12-09, WCAG audit A2,
+    /// criterion 3.3.6): one press of Cancel Download lost gigabytes, with
+    /// no question. Return keeps downloading.
+    static func confirmCancelDownload(of what: String) -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Cancel the \(what) download?"
+        alert.informativeText = "What has downloaded so far isn't kept. To use \(what) later, the download starts again from the beginning."
+        alert.addButton(withTitle: "Keep Downloading")
+        alert.addButton(withTitle: "Cancel Download")
+        let cancelled = alert.runModal() == .alertSecondButtonReturn
+        AVMLog.write("Guest House: Cancel Download for \(what) \(cancelled ? "confirmed" : "not confirmed; it goes on").")
+        return cancelled
     }
 
     @ViewBuilder
@@ -507,10 +529,10 @@ struct LinuxDownloadView: View {
         case .finished(let url):
             Text("Ready, and chosen as the installer: \(url.lastPathComponent)")
         case .failed(let message):
-            Text(message)
-                .foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("Error: \(message)")
+            // 2026-12-09, WCAG audit F2 (1.4.3, 1.4.6): the words in the
+            // text's own colour with "Error:" shown, as VoiceOver heard it;
+            // the red is on a sign beside them.
+            SheetError(message: message)
         }
     }
 
@@ -524,8 +546,11 @@ struct LinuxDownloadView: View {
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityHint("Downloads the installer, checks it, and chooses it. Command Return.")
         case .finding, .downloading, .verifying:
-            Button("Cancel Download") { downloader.cancel() }
-                .accessibilityHint("Stops the download. Nothing is kept.")
+            Button("Cancel Download") {
+                // Finished or failed under the question: nothing to cancel.
+                if Self.confirmCancelDownload(of: downloader.distribution.title), downloader.isBusy { downloader.cancel() }
+            }
+            .accessibilityHint("Asks first. Stops the download; nothing is kept.")
             Button("Keep Downloading in Background") {
                 Announcer.shared.announce("Guest House keeps downloading \(downloader.distribution.title), says how far along it is every 10 percent, and chooses it as the installer when it's checked.", tone: .info)
                 dismiss()
@@ -535,6 +560,14 @@ struct LinuxDownloadView: View {
         case .finished:
             Button("Close") { dismiss() }
                 .keyboardShortcut(.escape, modifiers: [])
+            // 2026-12-09, tenth audit #4.5: another Linux, once one is ready.
+            // The list could be changed and nothing started a download,
+            // so the only way to a different one was to cancel the wizard.
+            if choice != downloader.distribution {
+                Button("Download \(choice.title)") { downloader.start(choice) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                    .accessibilityHint("Downloads the installer, checks it, and chooses it. Command Return.")
+            }
         }
     }
 }
@@ -584,6 +617,157 @@ enum LinuxDownloadJob {
                 }
             }
             fflush(stdout)
+        }
+    }
+}
+
+// MARK: - Sheets at a larger text size (2026-12-09, WCAG audit F10)
+
+/// A sheet's content over its row of buttons. When the content is taller
+/// than the screen has room for (a larger text size, a small display), it
+/// scrolls and the buttons stay in view; a sheet was as tall as its
+/// content, so its end and its buttons were off the screen.
+///
+/// 2026-12-09, review of the WCAG fixes: once in a scroll area, always in
+/// it. It was put into one when it was too tall and taken out again when
+/// it fitted: each change made the content anew, so VoiceOver's place and
+/// the keyboard's were lost every time a list crossed the line (Bluetooth
+/// devices found and lost). A sheet that fits, which is every sheet at the
+/// usual text size on a usual display, is not in a scroll area at all, as
+/// before the WCAG audit: VoiceOver asks to interact with a scroll area,
+/// one step more on every such sheet for the people who use this most.
+///
+/// Here, in a file the test package also compiles, so it uses nothing but
+/// SwiftUI and AppKit; every sheet of the app can use it.
+struct SheetScroll<Content: View, Buttons: View>: View {
+    let minWidth: CGFloat
+    private let content: Content
+    private let buttons: Buttons
+    /// How tall the content is, once it has been laid out.
+    @State private var contentHeight: CGFloat?
+    /// Too tall for the room at some point since the sheet opened.
+    @State private var scrolls = false
+    /// Room round the content inside the scroll area, so a focus ring at
+    /// its edge isn't cut. The scroll area reaches the same distance out
+    /// of its place, so the content sits where it would with none.
+    private let ringRoom: CGFloat = 4
+
+    init(minWidth: CGFloat, @ViewBuilder content: () -> Content, @ViewBuilder buttons: () -> Buttons) {
+        self.minWidth = minWidth
+        self.content = content()
+        self.buttons = buttons()
+    }
+
+    /// The most of the screen's height the content takes before it scrolls.
+    private var room: CGFloat {
+        max(((NSScreen.main?.visibleFrame.height ?? 800) * 0.62).rounded(), 260)
+    }
+
+    private var measured: some View {
+        VStack(alignment: .leading, spacing: 18) { content }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(GeometryReader { geometry in
+                Color.clear
+                    .onAppear { note(geometry.size.height) }
+                    .onChange(of: geometry.size.height) { note($0) }
+            })
+    }
+
+    /// The content's own height, whatever the scroll area's is. A scroll
+    /// bar that appears narrows the text and makes it taller still, so the
+    /// two can't chase each other: taller than the room stays taller.
+    private func note(_ height: CGFloat) {
+        guard height > 0 else { return }
+        if let known = contentHeight, abs(known - height) < 0.5 { return }
+        contentHeight = height
+        if height > room { scrolls = true }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            if scrolls {
+                ScrollView { measured.padding(ringRoom) }
+                    // As tall as the content, and the room at the most.
+                    .frame(height: contentHeight.map { min($0, room) + ringRoom * 2 })
+                    .frame(maxHeight: room + ringRoom * 2)
+                    .padding(-ringRoom)
+            } else {
+                measured
+            }
+            SheetButtonRow { buttons }
+        }
+        .padding(28)
+        .frame(minWidth: minWidth)
+    }
+}
+
+/// A sheet's buttons at its trailing edge, in one row while they fit and
+/// on more rows when they don't (a larger text size): in an HStack the
+/// row grew wider than the sheet and its buttons were cut.
+struct SheetButtonRow: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 8
+
+    private struct Row {
+        var items: [(index: Int, size: CGSize)] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func rows(_ subviews: Subviews, width: CGFloat) -> [Row] {
+        var rows = [Row()]
+        for index in subviews.indices {
+            let size = subviews[index].sizeThatFits(.unspecified)
+            if !rows[rows.count - 1].items.isEmpty, rows[rows.count - 1].width + spacing + size.width > width {
+                rows.append(Row())
+            }
+            let last = rows.count - 1
+            rows[last].width += (rows[last].items.isEmpty ? 0 : spacing) + size.width
+            rows[last].height = max(rows[last].height, size.height)
+            rows[last].items.append((index: index, size: size))
+        }
+        return rows
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? .infinity
+        let laid = rows(subviews, width: width)
+        let widest = laid.map(\.width).max() ?? 0
+        let height = laid.reduce(0) { $0 + $1.height } + lineSpacing * CGFloat(max(laid.count - 1, 0))
+        // The whole width it is offered, so the buttons sit at its
+        // trailing edge.
+        return CGSize(width: width.isFinite ? max(width, 0) : widest, height: height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in rows(subviews, width: bounds.width) {
+            var x = max(bounds.maxX - row.width, bounds.minX)
+            for item in row.items {
+                subviews[item.index].place(at: CGPoint(x: x, y: y + (row.height - item.size.height) / 2),
+                                           proposal: ProposedViewSize(item.size))
+                x += item.size.width + spacing
+            }
+            y += row.height + lineSpacing
+        }
+    }
+}
+
+/// A failure, shown (2026-12-09, WCAG audit F2, criteria 1.4.3 and 1.4.6):
+/// "Error:" and the words in the text's own colour, where they were red at
+/// 3 to 1, and a red warning sign beside them. VoiceOver reads "Error:" and
+/// the words, as before; the sign is for the eye alone.
+struct SheetError: View {
+    let message: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+                .accessibilityHidden(true)
+            Text("Error: \(message)")
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityLabel("Error: \(message)")
         }
     }
 }

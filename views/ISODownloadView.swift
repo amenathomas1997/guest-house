@@ -39,23 +39,24 @@ struct ISODownloadView: View {
 
     /// No web page: Guest House gets Windows from Microsoft's servers itself.
     private var automaticBody: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): scrolls when it is
+        // taller than the screen has room for, the buttons kept in view
+        // (SheetScroll, LinuxISODownload.swift). The same for Microsoft's
+        // page, further on.
+        SheetScroll(minWidth: 460) {
             Text("Download Windows 11 for ARM")
-                .font(.title)
+                .font(TextSize.font(.title))
                 .accessibilityAddTraits(.isHeader)
-            Text("Guest House gets Windows 11 for ARM straight from Microsoft's servers, the way Microsoft's own Media Creation Tool does, in your Mac's language: there's no web page to use. It says how far along it is every 10 percent, checks the download against Microsoft's checksum, makes it into an installer and chooses it for you. It's about 4.5 gigabytes, and needs about 20 gigabytes free while it works.")
-                .foregroundStyle(.secondary)
+            // 2026-12-09, WCAG audit F1 (1.4.6): the text's own colour, not
+            // grey. F19 (3.1.3): "checks the download against Microsoft's
+            // checksum" in plain words.
+            Text("Guest House gets Windows 11 for ARM straight from Microsoft's servers, the way Microsoft's own Media Creation Tool does, in your Mac's language: there's no web page to use. It says how far along it is every 10 percent, checks that the download arrived undamaged, makes it into an installer and chooses it for you. It's about 4.5 gigabytes, and needs about 20 gigabytes free while it works.")
                 .fixedSize(horizontal: false, vertical: true)
 
             automaticStatus
-
-            HStack {
-                Spacer()
-                automaticButtons
-            }
+        } buttons: {
+            automaticButtons
         }
-        .padding(28)
-        .frame(minWidth: 460)
     }
 
     @ViewBuilder
@@ -83,10 +84,9 @@ struct ISODownloadView: View {
         case .finished(let url):
             Text("Ready, and chosen as the installer: \(url.lastPathComponent)")
         case .failed(let message):
-            Text(message)
-                .foregroundStyle(.red)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityLabel("Error: \(message)")
+            // 2026-12-09, WCAG audit F2: "Error:" and the words in the
+            // text's own colour, the red on a sign (SheetError).
+            SheetError(message: message)
         }
     }
 
@@ -102,8 +102,17 @@ struct ISODownloadView: View {
                 .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityHint("Gets Windows from Microsoft, checks it, makes the installer and chooses it. Command Return.")
         case .finding, .downloading, .verifying, .building:
-            Button("Cancel Download") { automatic.cancel() }
-                .accessibilityHint("Stops. Nothing is kept.")
+            // 2026-12-09, WCAG audit A2 (3.3.6): asks first; one press
+            // threw gigabytes away. Return keeps downloading. Not if it
+            // finished or failed under the question.
+            Button("Cancel Download") {
+                guard LinuxDownloadView.confirmCancelDownload(of: "Windows 11") else { return }
+                switch automatic.phase {
+                case .finding, .downloading, .verifying, .building: automatic.cancel()
+                case .idle, .finished, .failed: break
+                }
+            }
+            .accessibilityHint("Asks first. Stops the download; nothing is kept.")
             Button("Keep Going in Background") {
                 Announcer.shared.announce("Guest House keeps going, says how far along it is every 10 percent, and chooses Windows as the installer when it's ready.", tone: .info)
                 dismiss()
@@ -119,12 +128,12 @@ struct ISODownloadView: View {
     // MARK: Microsoft's page, in the browser
 
     private var browserBody: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        SheetScroll(minWidth: 460) {
             Text("Download Windows 11 for ARM")
-                .font(.title)
+                .font(TextSize.font(.title))
                 .accessibilityAddTraits(.isHeader)
             Text("The download happens on Microsoft's own page, in your browser. Guest House opens the page, tells you how the download is going every gigabyte, checks the file when it's done, and picks it for you. It's about 8 gigabytes, and usually takes 30 to 90 minutes.")
-                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
 
             HStack {
                 Text("Watching: \(assistant.folder.lastPathComponent)")
@@ -135,14 +144,9 @@ struct ISODownloadView: View {
             }
 
             status
-
-            HStack {
-                Spacer()
-                buttons
-            }
+        } buttons: {
+            buttons
         }
-        .padding(28)
-        .frame(minWidth: 460)
         .onAppear { assistant.inBackground = false }
         // Closed any other way while it's still going: it goes on in the
         // background rather than stopping unannounced.
@@ -173,9 +177,7 @@ struct ISODownloadView: View {
         case .finished(let url):
             Text("Ready: \(url.lastPathComponent)")
         case .failed(let message):
-            Text(message)
-                .foregroundStyle(.red)
-                .accessibilityLabel("Error: \(message)")
+            SheetError(message: message)
         }
     }
 

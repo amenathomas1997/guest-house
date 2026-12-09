@@ -1342,11 +1342,23 @@ enum SaveResumeTestJob {
         print("   QEMU: \(reading.openFiles) of \(reading.fileLimit) files, \(reading.memoryBytes >> 20) MB")
         check("the health check reads QEMU", reading.openFiles > 50 && reading.fileLimit >= 10240 && reading.memoryBytes > 1 << 20)
         check("it says what the health check found", first.contains("health check"))
+        // 2026-12-09, tenth audit #5.11: since 0.4.52 neither is said when
+        // Guest House turns the Mac's shortcuts off itself while the
+        // keyboard is in a machine (MacShortcutsInMachine), and the start's
+        // line was reworded ("the Mac's own shortcuts hold" and their
+        // names, for every Control key the Mac keeps, not only the arrows).
+        // This still looked for "the Mac's Spaces shortcuts hold", so it
+        // failed with the shortcuts on and tested nothing with them off.
+        // Matched on "shortcuts hold", the part both wordings share.
         let taken = VMManager.macTakesControlArrows
-        print("   the Mac's Spaces shortcuts hold Control and the arrows: \(taken)")
-        check("it speaks of the Mac's Control-arrow shortcuts only if they're on", first.contains("Control-Right Arrow") == taken)
+        let given = MacShortcutsInMachine.allowed
+        let domain = "com.apple.symbolichotkeys" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let kept = MacKeptKeys.kept(CFPreferencesCopyAppValue("AppleSymbolicHotKeys" as CFString, domain) as? [String: Any])
+        print("   the Mac's shortcuts hold Control and the arrows: \(taken); any Control key: \(!kept.isEmpty); Guest House turns them off in a machine: \(given)")
+        check("it speaks of the Mac's Control-arrow shortcuts only if they're on and stay on in a machine", first.contains("Control-Right Arrow") == (taken && !given))
         if guest == .windows {
-            check("the start warned of them only if they're on", log().contains("the Mac's Spaces shortcuts hold") == taken)
+            check("the start warned of the Mac's shortcuts only if they're on and stay on in a machine", log().contains("shortcuts hold") == (!kept.isEmpty && !given))
         }
         if guest != .windows {
             check("it found this machine good", first.contains("looks good"))
@@ -1475,6 +1487,15 @@ enum SaveResumeTestJob {
         try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
         AVMPaths.supportDirectoryOverride = support
         defer { try? FileManager.default.removeItem(at: support) }
+        // 2026-12-09, tenth audit #5.1: this job's list of machines holds
+        // only "CT Test", and WindowsApps' first look took every Windows
+        // app the user had kept in the Dock for one whose machine is gone:
+        // into the Trash, out of the Dock, the Dock restarted. With a
+        // test's support folder set, WindowsApps keeps to that folder and
+        // leaves the Dock alone; checked before it is started.
+        let keptApart = [WindowsApps.pinnedFolder, WindowsApps.homePinnedFolder].allSatisfy { $0.path.hasPrefix(support.path + "/") }
+        check("kept Windows apps are looked for in this test's own folder, not the user's", keptApart)
+        guard keptApart else { return false }
         let store = VMStore()
         var config = configuration(folder: clone, guest: .windows)
         config.name = "CT Test"
@@ -1490,9 +1511,12 @@ enum SaveResumeTestJob {
         }
         check("someone is signed in", await signInForTest(session.manager, agent))
         // Opened in Windows by the helper, in the signed-in session, once
-        // the helper is in (WindowsApps' own watch installs it).
+        // the helper is in (WindowsApps' own watch installs it). Up to
+        // 13 minutes: a first install that fails in Windows is tried again
+        // after ten (2026-12-08, 0.4.64's run gave up at five; one that
+        // only got no answer is tried again within seconds since 2026-12-09).
         var opened = false
-        for _ in 0..<60 where !opened {
+        for _ in 0..<156 where !opened {
             try? await Task.sleep(for: .seconds(5))
             let installed = (try? await WindowsApps.readGuestFile(session.manager, WindowsApps.guestFolder + #"\apps\running.txt"#)) ?? nil
             guard !(installed ?? "").isEmpty else { continue }
@@ -1511,6 +1535,13 @@ enum SaveResumeTestJob {
         print("   Mac app: \(standIn?.localizedName ?? "none")")
         check("Character Map has its own Mac app, as Command-Tab lists it", standIn != nil)
         guard let standIn else { session.forceStop(); return false }
+        // Not in its first two seconds (2026-12-09): the Mac app takes an
+        // activation that soon after Guest House opened it for macOS's own
+        // doing, not a person's switch (tenth audit #5.5), and this test,
+        // which looks for it every two seconds and switched the moment it
+        // saw it, then failed or passed by where in those two seconds it
+        // looked. Nobody finds a new app in Command-Tab that fast.
+        try? await Task.sleep(for: .seconds(4))
         // As Command-Tab does: the app becomes the active one, nothing more.
         // As Command-Tab does: the app is made active, and nothing else
         // reaches it. macOS refuses a test in the background
@@ -1667,10 +1698,24 @@ enum SaveResumeTestJob {
         for name in old + [someoneElse] {
             try? FileManager.default.createDirectory(at: target.appendingPathComponent(name), withIntermediateDirectories: true)
         }
+        // Each old one says whose it is, as a real backup does (2026-12-09):
+        // since 2026-11-05 only packages with this machine's id inside are
+        // cleared away, and these were bare folders, so "the oldest is gone"
+        // had failed ever since, unnoticed. A fourth has this machine's
+        // name and nothing inside: another machine's of the same file name,
+        // which must stay.
+        var other = config
+        other.id = UUID()
+        let unmarked = "\(base) backup 2020-01-04 0000.\(ext)"
+        try? FileManager.default.createDirectory(at: target.appendingPathComponent(unmarked), withIntermediateDirectories: true)
+        for (name, whose) in old.map({ ($0, config) }) + [(someoneElse, other)] {
+            try? MachineArchive.manifestData(for: whose, appVersion: nil)
+                .write(to: target.appendingPathComponent(name).appendingPathComponent(MachineArchive.manifestName))
+        }
         check("it says it's done", await MachineArchiveController.shared.backUp(config, into: target))
         let names = (try? FileManager.default.contentsOfDirectory(atPath: target.path)) ?? []
         print("   \(names.sorted().joined(separator: ", "))")
-        let new = names.first { $0.hasPrefix("\(base) backup ") && !old.contains($0) }
+        let new = names.first { $0.hasPrefix("\(base) backup ") && !old.contains($0) && $0 != unmarked }
         check("the new backup is there", new != nil)
         if let new {
             let inside = (try? FileManager.default.contentsOfDirectory(atPath: target.appendingPathComponent(new).path)) ?? []
@@ -1679,6 +1724,7 @@ enum SaveResumeTestJob {
         check("the oldest is gone", !names.contains(old[0]))
         check("the newer two stay", names.contains(old[1]) && names.contains(old[2]))
         check("another machine's backup stays", names.contains(someoneElse))
+        check("one of this name that doesn't say whose it is stays", names.contains(unmarked))
         return ok
     }
 
@@ -2358,7 +2404,7 @@ enum SaveResumeTestJob {
         check("the clock was set from the Mac's at the start", atStart.map { abs($0) <= 5 } ?? false)
         do { try await manager.pauseVM() } catch { check("it paused", false); await shutDown(manager); return false }
         try? await Task.sleep(for: .seconds(180))
-        do { try await manager.resumeVM() } catch { check("it resumed", false); await shutDown(manager); return false }
+        do { try await manager.resumeVM(settingClock: false) } catch { check("it resumed", false); await shutDown(manager); return false }
         let behind = await offset()
         print(String(format: "   right after the pause it is %.0f s from the Mac's", behind ?? .nan))
         if let atStart, let behind {

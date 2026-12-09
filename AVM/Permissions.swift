@@ -153,6 +153,20 @@ final class PermissionsCenter: ObservableObject {
         }
     }
 
+    /// 2026-12-09, tenth audit #4.7: Check Again, with its answer said. It
+    /// only changed text elsewhere in the window, so with VoiceOver the
+    /// button seemed to do nothing, whatever it found.
+    func checkAgainAndSay() {
+        checkVoiceOver {
+            let names = PermissionsCenter.shared.missing.map(\.title)
+            if names.isEmpty {
+                Announcer.shared.announce("Everything Guest House needs for your setup is allowed.", tone: .success)
+            } else {
+                Announcer.shared.announce("Not allowed yet: \(MachineArchive.spokenList(names)).", tone: .info)
+            }
+        }
+    }
+
     nonisolated static func automationStatus(ask: Bool) -> OSStatus {
         var address = AEAddressDesc()
         let id = "com.apple.VoiceOver"
@@ -237,11 +251,21 @@ final class PermissionsCenter: ObservableObject {
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 640),
-                             styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        // 2026-12-09, WCAG audit F10 (1.4.4, 1.4.10): resizable, and no
+        // taller than the screen. It was fixed at 600 by 640, taller than a
+        // small screen at a larger-text resolution, with Done off its foot.
+        // The permissions scroll; Check Again and Done stay in view.
+        let room = (NSScreen.main?.visibleFrame.height ?? 700) - 60
+        let panel = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: max(PermissionsView.minimumSize.height, min(640, room))),
+                             styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
         panel.title = "Guest House Permissions"
         panel.isReleasedWhenClosed = false
-        panel.contentView = NSHostingView(rootView: PermissionsView(close: { [weak self] in self?.window?.close() }))
+        let hosting = NSHostingView(rootView: PermissionsView(close: { [weak self] in self?.window?.close() }).textSizeRoot())
+        // Only its smallest size binds the window: with the default, the
+        // view's ideal size would set the window's size again.
+        hosting.sizingOptions = [.minSize]
+        panel.contentView = hosting
+        panel.contentMinSize = PermissionsView.minimumSize
         panel.center()
         window = panel
         // Fresh each time Guest House comes back, from System Settings say.
@@ -257,28 +281,32 @@ struct PermissionsView: View {
     @ObservedObject private var center = PermissionsCenter.shared
     let close: () -> Void
 
+    /// The smallest the window goes (F10); everything above the buttons scrolls.
+    static let minimumSize = NSSize(width: 400, height: 280)
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("Guest House Permissions")
-                        .font(.title)
+                        .font(TextSize.font(.title))
                         .accessibilityAddTraits(.isHeader)
                     Text(center.missing.isEmpty
                          ? "Everything Guest House needs for your setup is allowed."
                          : "Guest House needs \(center.missing.count == 1 ? "one permission" : "\(center.missing.count) permissions") for what you've set up. Choose each one's button; macOS asks, or opens the place to turn it on. This window opens by itself only while something is missing; Guest House, Permissions opens it any time.")
-                        .fixedSize(horizontal: false, vertical: true)
+                        // F11 (1.4.8): lines of at most 80 characters.
+                        .readableParagraph()
                     ForEach(center.items) { item in
                         VStack(alignment: .leading, spacing: 6) {
                             Text(item.title)
-                                .font(.headline)
+                                .font(TextSize.font(.headline))
                                 .accessibilityAddTraits(.isHeader)
                             Text(status(item))
                                 .accessibilityLabel("Status: \(status(item))")
+                            // F1 (1.4.3, 1.4.6): in the primary colour; grey
+                            // was 3.8:1 in light mode.
                             Text(item.why)
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                                .explanation()
                             if item.state != .allowed {
                                 Button(item.button) { center.allow(item) }
                                     .accessibilityHint(item.why)
@@ -291,7 +319,7 @@ struct PermissionsView: View {
             }
             Divider()
             HStack {
-                Button("Check Again") { center.checkVoiceOver() }
+                Button("Check Again") { center.checkAgainAndSay() }
                     .accessibilityHint("Reads every permission again, after you've changed one in System Settings")
                 Spacer()
                 Button("Done") { close() }
@@ -299,7 +327,7 @@ struct PermissionsView: View {
             }
             .padding(16)
         }
-        .frame(width: 600, height: 640)
+        .frame(minWidth: Self.minimumSize.width, idealWidth: 600, minHeight: Self.minimumSize.height, idealHeight: 640)
         .onAppear { center.refresh() }
     }
 
