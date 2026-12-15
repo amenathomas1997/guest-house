@@ -367,6 +367,7 @@ struct MacSettingsView: View {
                     .font(TextSize.font(.title2))
                     .accessibilityLabel("Settings for \(configuration.name): \(category.title)")
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityHeading(.h1)
                 if isRunning || MacGuestRunner.shared.runningID == configuration.id {
                     Text("Shut \(configuration.name) down to change its settings.")
                 }

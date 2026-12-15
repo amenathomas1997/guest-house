@@ -287,12 +287,14 @@ your first stop.
 
 A machine's Settings open on **General**. The first thing in the window
 is a toolbar, "Categories". Interact with it (VO-Shift-Down), and move
-with VO-Right and VO-Left. Press VO-Space to show **General**,
-**Sharing**, **Devices**, **Display and Sound** or **Startup and
-Recovery**. The one showing says "selected". Command-1 to Command-5 do
-the same from anywhere in Settings.
+through its tabs with VO-Right and VO-Left. Press VO-Space to show
+**General**, **Sharing**, **Devices**, **Display and Sound** or
+**Startup and Recovery**. The one showing says "selected". Command-1 to
+Command-5 do the same from anywhere in Settings, and VoiceOver says
+which one you chose: "Sharing settings".
 
-The category's name is the heading after the toolbar. Close and Save
+The heading after the toolbar says whose settings these are and which
+category is showing: "Settings for Work PC: Sharing". Close and Save
 Settings are always the last two buttons in the window. Save Settings
 keeps the changes made in every category.
 
@@ -1078,9 +1080,10 @@ categories:
 - **Keyboard**: Caps Lock as the screen reader key.
 - **Devices**: Restart USB Helper.
 
-The categories are a toolbar. Press VO-Shift-Down to go into it, and
-VO-Left and VO-Right to move through it. Command-1 to Command-5 choose a
-category from anywhere in Settings.
+The categories are the same toolbar of tabs as in a machine's Settings,
+and work the same way. Press VO-Shift-Down to go into it, and VO-Left
+and VO-Right to move through it. Command-1 to Command-5 choose a category
+from anywhere in Settings, and VoiceOver says which.
 
 A machine's own Settings are Command-Option-Comma in the Virtual
 Machines list.

@@ -235,8 +235,10 @@ struct SettingsView: View {
             VStack(spacing: 24) {
                 Text(category.title)
                     .font(TextSize.font(.largeTitle))
-                    .accessibilityLabel("Settings: \(category.title)")
+                    // Whose settings, as a macOS machine's say (2026-12-15).
+                    .accessibilityLabel("Settings for \(configuration.name): \(category.title)")
                     .accessibilityAddTraits(.isHeader)
+                    .accessibilityHeading(.h1)
 
                 // 2026-12-09, WCAG audit F11 (1.4.8): from the leading edge.
                 // A paragraph is now at most 80 characters wide, and a
@@ -2276,7 +2278,8 @@ enum SettingsCategory: String, CaseIterable, Identifiable, SettingsCategoryItem 
         switch self {
         case .general: return "gearshape"
         case .sharing: return "square.and.arrow.up.on.square"
-        case .devices: return "keyboard"
+        // As in Guest House's own Settings, where the keyboard is Keyboard's.
+        case .devices: return "cable.connector"
         case .displayAndSound: return "display"
         case .startupAndRecovery: return "arrow.counterclockwise"
         }
@@ -2285,8 +2288,14 @@ enum SettingsCategory: String, CaseIterable, Identifiable, SettingsCategoryItem 
 
 /// The categories as a toolbar VoiceOver reads as one: "Categories,
 /// toolbar". VO-Shift-Down goes into it, VO-Left and VO-Right go through
-/// its buttons, and VO-Space chooses one; the one showing is "selected".
+/// its tabs, and VO-Space chooses one; the one showing is "selected".
 /// Command-1, Command-2 and on choose them from anywhere in Settings.
+///
+/// Tabs, as macOS has its own since SwiftUI's TabView (2026-12-15, the
+/// user's report that the toolbar was inconsistent with VoiceOver). They
+/// were push buttons that gave "selected" twice, as a value made by hand and
+/// as a state, and the toolbar itself said nothing of which was chosen. Now a
+/// tab's own value says it, once, and the toolbar names the chosen one too.
 ///
 /// AppKit's buttons, not SwiftUI's (2026-11-03, the user's report that VoiceOver
 /// didn't always find the categories): a SwiftUI toolbar in a hosting view of its
@@ -2303,6 +2312,7 @@ struct SettingsCategoryBar<Category: SettingsCategoryItem>: NSViewRepresentable 
 
     func updateNSView(_ toolbar: CategoryToolbar, context: Context) {
         toolbar.choose = { selection = categories[$0] }
+        toolbar.followTextSize()
         toolbar.selectedIndex = categories.firstIndex(of: selection)
     }
 
@@ -2319,10 +2329,24 @@ final class CategoryToolbar: NSStackView {
     var selectedIndex: Int? {
         didSet {
             guard selectedIndex != oldValue else { return }
-            for case let (index, button as CategoryButton) in arrangedSubviews.enumerated() {
-                button.isChosen = index == selectedIndex
-            }
+            // The one left first, whichever way the choice went: going back,
+            // VoiceOver was told of the new one before the old one.
+            let buttons = self.buttons
+            for (index, button) in buttons.enumerated() where index != selectedIndex { button.isChosen = false }
+            if let selectedIndex, buttons.indices.contains(selectedIndex) { buttons[selectedIndex].isChosen = true }
         }
+    }
+
+    private var buttons: [CategoryButton] { arrangedSubviews.compactMap { $0 as? CategoryButton } }
+    private var textSizePercent = TextSize.percent
+
+    /// Every title at the text size chosen now. Changed while Settings was
+    /// open, only a category chosen afterwards took the new size (2026-12-15).
+    func followTextSize() {
+        guard textSizePercent != TextSize.percent else { return }
+        textSizePercent = TextSize.percent
+        buttons.forEach { $0.followTextSize() }
+        invalidateIntrinsicContentSize()
     }
 
     init(items: [(title: String, symbol: String)]) {
@@ -2341,13 +2365,33 @@ final class CategoryToolbar: NSStackView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    @objc private func chosen(_ sender: NSButton) { choose?(sender.tag) }
+    @objc private func chosen(_ sender: NSButton) {
+        choose?(sender.tag)
+        // Chosen with Command and its number, VoiceOver's cursor is
+        // somewhere else in the window, and nothing was said (2026-12-15).
+        // With VO-Space it is on the tab, which says "selected" itself.
+        if let event = NSApp.currentEvent, event.type == .keyDown, event.modifierFlags.contains(.command) {
+            say("\(sender.title) settings")
+        }
+    }
+
+    /// Not through Announcer: it answers a key, and is no message to keep.
+    private func say(_ words: String) {
+        guard NSWorkspace.shared.isVoiceOverEnabled, let window else { return }
+        NSAccessibility.post(element: window, notification: .announcementRequested, userInfo: [
+            .announcement: words,
+            .priority: NSAccessibilityPriorityLevel.high.rawValue,
+        ])
+    }
 
     override func isAccessibilityElement() -> Bool { true }
     /// Not "dimmed".
     override func isAccessibilityEnabled() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .toolbar }
     override func accessibilityLabel() -> String? { "Categories" }
+    override func accessibilitySelectedChildren() -> [Any]? {
+        buttons.filter(\.isChosen).compactMap(\.cell)
+    }
 }
 
 final class CategoryButton: NSButton {
@@ -2375,11 +2419,18 @@ final class CategoryButton: NSButton {
         font = Self.titleFont(chosen: false)
         keyEquivalent = String(number)
         keyEquivalentModifierMask = .command
-        setAccessibilityHelp("Shows the \(title) settings. Command-\(number).")
+        // "Command 1": with a hyphen VoiceOver can say "dash" (W9).
+        setAccessibilityHelp("Shows the \(title) settings. Command \(number).")
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func followTextSize() {
+        font = Self.titleFont(chosen: isChosen)
+        invalidateIntrinsicContentSize()
+        needsDisplay = true
+    }
 
     /// The title's font, at Guest House's text size; bold for the chosen one.
     private static func titleFont(chosen: Bool) -> NSFont {
@@ -2417,13 +2468,20 @@ final class CategoryButton: NSButton {
 
 }
 
-/// What VoiceOver reads of a button is its cell: its title, not what its picture
-/// is of. Said, too: "General, selected, button".
+/// What VoiceOver reads of a button is its cell: its title, not what its
+/// picture is of. A tab, whose value of 1 VoiceOver reads as "selected".
 final class CategoryButtonCell: NSButtonCell {
     var isChosen = false
+    override func accessibilityRole() -> NSAccessibility.Role? { .radioButton }
+    override func accessibilitySubrole() -> NSAccessibility.Subrole? { .tabButtonSubrole }
+    override func accessibilityRoleDescription() -> String? {
+        NSAccessibility.Role.radioButton.description(with: .tabButtonSubrole)
+    }
     override func accessibilityLabel() -> String? { title }
-    override func accessibilityValue() -> Any? { isChosen ? "selected" : "" }
-    override func isAccessibilitySelected() -> Bool { isChosen }
+    override func accessibilityValue() -> Any? { NSNumber(value: isChosen ? 1 : 0) }
+    /// A click doesn't turn the button's own state over, which AppKit told
+    /// VoiceOver of as one more change of value: isChosen is the only one.
+    override var nextState: Int { state.rawValue }
 }
 
 extension RestorePoints {

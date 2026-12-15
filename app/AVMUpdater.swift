@@ -264,6 +264,12 @@ struct ReleaseNote {
 enum ReleaseNotes {
     /// Newest first.
     static let all: [ReleaseNote] = [
+        ReleaseNote(version: "0.4.66", changes: [
+            "The Categories toolbar in Settings now works the same way with VoiceOver in every Settings window: a machine's and Guest House's own. The categories are tabs, and the one showing says selected, once.",
+            "Command-1 to Command-5 in Settings now say which category you chose, such as Sharing settings. They said nothing before.",
+            "In a Windows or Linux machine's Settings, the heading after the toolbar names the machine as well as the category, as a Mac machine's already did.",
+            "When you change the text size, every title in the Categories toolbar changes with it.",
+        ]),
         ReleaseNote(version: "0.4.65", changes: [
             "This release follows a top to bottom review of Guest House's code and a full accessibility review against WCAG 2.2 at its strictest level, AAA. Everything they found is fixed. The larger changes are below.",
             "Fixed: Export and Back Up refused most Windows machines, saying Guest House couldn't clear the setup answers from the install volume. They work again.",

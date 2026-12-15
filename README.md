@@ -101,7 +101,8 @@ A machine's Settings come in five categories: **General**, **Sharing**,
 **Devices**, **Display and Sound** and **Startup and Recovery**. The
 categories are in a toolbar named "Categories", at the start of the
 window. Interact with it, then press VO-Right and VO-Space to choose
-one. Command-1 to Command-5 choose one too. Save Settings keeps the
+one; the one showing says "selected". Command-1 to Command-5 choose one
+too, and VoiceOver says which. Save Settings keeps the
 changes made in every category. In the Virtual Machines list,
 Command-Option-Comma opens the selected machine's Settings.
 

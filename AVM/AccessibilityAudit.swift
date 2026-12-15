@@ -345,15 +345,15 @@ private final class Auditor {
             // each a screen of its own: only the one showing is there to read.
             let name = category == .general ? "" : ", \(category.title)"
             return [
-                Screen(name: "Windows Settings\(name)", size: NSSize(width: 760, height: 1400), headings: title("Settings: \(category.title)")) {
+                Screen(name: "Windows Settings\(name)", size: NSSize(width: 760, height: 1400), headings: title("Settings for \(s.windows.name): \(category.title)")) {
                     host(SettingsView(configuration: s.windows, isRunning: false, startCategory: category))
                 },
-                Screen(name: "Ubuntu Settings\(name)", size: NSSize(width: 760, height: 1400), headings: title("Settings: \(category.title)")) {
+                Screen(name: "Ubuntu Settings\(name)", size: NSSize(width: 760, height: 1400), headings: title("Settings for \(s.ubuntu.name): \(category.title)")) {
                     host(SettingsView(configuration: s.ubuntu, isRunning: false, startCategory: category))
                 },
             ]
         } + [
-            Screen(name: "Windows Settings, running", size: NSSize(width: 760, height: 1400), headings: title("Settings: General")) {
+            Screen(name: "Windows Settings, running", size: NSSize(width: 760, height: 1400), headings: title("Settings for \(s.windows.name): General")) {
                 host(SettingsView(configuration: s.windows, isRunning: true))
             },
             Screen(name: "New macOS Virtual Machine", size: NSSize(width: 640, height: 900), headings: title("New macOS Virtual Machine")) {
@@ -610,6 +610,21 @@ private final class Auditor {
             if before.role == "AXStaticText", !n.name.isEmpty,
                before.text.caseInsensitiveCompare(n.name) == .orderedSame {
                 add(.warning, n, "The text just before it says \"\(before.text)\" too, so VoiceOver says it twice in a row. Hide one from VoiceOver, or give the \(spokenRole(n.role)) a shorter label.")
+            }
+        }
+
+        // The Categories toolbar (2026-12-15): the same in every Settings
+        // window, tabs of which exactly one says it is chosen, by its value
+        // alone, and the heading after it names that one.
+        if let bar = nodes.firstIndex(where: { $0.role == "AXToolbar" && $0.name == "Categories" }) {
+            let tabs = nodes[(bar + 1)...].prefix { $0.depth > nodes[bar].depth }
+            let chosen = tabs.filter { $0.value == "1" }
+            if tabs.isEmpty || tabs.contains(where: { $0.role != "AXRadioButton" || !["0", "1"].contains($0.value) }) {
+                add(.error, nodes[bar], "Not every category is a tab with a value of 0 or 1, so VoiceOver can't say which is selected the same way in each Settings window.")
+            } else if chosen.count != 1 {
+                add(.error, nodes[bar], "\(chosen.count) categories say they are selected; one must.")
+            } else if let name = chosen.first?.name, !nodes.contains(where: { $0.isHeading && $0.text.hasSuffix(": \(name)") }) {
+                add(.error, nodes[bar], "\(name) is selected, and no heading names it.")
             }
         }
 
