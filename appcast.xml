@@ -10,6 +10,15 @@
              original project's releases are not listed: they are built for
              its own app and could not be installed over this one. -->
         <item>
+            <title>Version 0.4.66</title>
+            <sparkle:version>86</sparkle:version>
+            <sparkle:shortVersionString>0.4.66</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
+            <description><![CDATA[<ul><li>The Categories toolbar in Settings now works the same way with VoiceOver in every Settings window: a machine&#x27;s and Guest House&#x27;s own. The categories are tabs, and the one showing says selected, once.</li><li>Command-1 to Command-5 in Settings now say which category you chose, such as Sharing settings. They said nothing before.</li><li>In a Windows or Linux machine&#x27;s Settings, the heading after the toolbar names the machine as well as the category, as a Mac machine&#x27;s already did.</li><li>When you change the text size, every title in the Categories toolbar changes with it.</li></ul>]]></description>
+            <pubDate>Tue, 15 Dec 2026 19:43:12 +0000</pubDate>
+            <enclosure url="https://github.com/amenathomas1997/guest-house/releases/download/v0.4.66/GuestHouse-0.4.66.zip" sparkle:edSignature="xn3TYS33R7YVdsBiNY4+KXCn6crYSBxFJqzSz4ORsK8cGiElpGzlWP6w/jMTS6gzghEPsYNv/mctixNto7laBg==" length="107094013" type="application/octet-stream" />
+        </item>
+        <item>
             <title>Version 0.4.65</title>
             <sparkle:version>85</sparkle:version>
             <sparkle:shortVersionString>0.4.65</sparkle:shortVersionString>
